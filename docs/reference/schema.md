@@ -10,6 +10,9 @@ This page documents all available properties and types for the Taskfile schema
 version 3, based on the
 [official JSON schema](https://taskfile.dev/schema.json).
 
+YAML merge keys (`<<: *anchor`) apply to every mapping below; see
+[Sharing settings between tasks](../guide.md#sharing-settings-between-tasks).
+
 ## Root Schema
 
 The root Taskfile schema defines the structure of your main `Taskfile.yml`.

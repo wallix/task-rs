@@ -1,0 +1,34 @@
+version: '3'
+
+vars:
+  <<: {GREETING: hello, NAME: nobody}
+  NAME: world
+
+tasks:
+  # Setting `internal: true` here would make the other tasks internal too.
+  _base: &base
+    dir: src
+    sources: ['**/*']
+    sandbox:
+      writes: [.cargo]
+
+  build:
+    <<: *base
+    cmds:
+      - pwd
+
+  cargo:
+    <<: *base
+    cmds:
+      - echo built > .cargo/out
+
+  escape:
+    <<: *base
+    cmds:
+      - echo escaped > ../escaped
+
+  greet:
+    env:
+      <<: {WHO: '{{.NAME}}'}
+    cmds:
+      - echo "{{.GREETING}} $WHO"

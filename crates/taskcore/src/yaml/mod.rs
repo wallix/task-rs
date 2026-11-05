@@ -5,9 +5,11 @@
 //! unmaintained). The value model, the typing of plain scalars, decode errors
 //! and their positions, and the emitter output are kept as serde_yaml_ng had
 //! them: the decoded values feed fingerprint checksums, so they must not
-//! drift. YAML syntax errors come from granit-parser, so they are worded and
-//! sometimes positioned differently: an unclosed `[` or `{` is reported at
-//! the bracket rather than where libyaml gave up, for one.
+//! drift. One addition: merge keys (`<<: *base`), which serde_yaml_ng kept as
+//! literal keys, are applied as go-yaml v3 applies them (`merge.rs`). YAML
+//! syntax errors come from granit-parser, so they are worded and sometimes
+//! positioned differently: an unclosed `[` or `{` is reported at the bracket
+//! rather than where libyaml gave up, for one.
 //!
 //! The code is derived from serde_yaml_ng 0.10.0 (MIT,
 //! <https://github.com/acatton/serde-yaml-ng>), Copyright 2016-2024 David
@@ -42,6 +44,7 @@ mod de;
 mod error;
 mod loader;
 mod mapping;
+mod merge;
 mod number;
 mod path;
 mod reader;

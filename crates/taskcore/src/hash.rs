@@ -929,7 +929,7 @@ mod tests {
               ALIAS: *n
               SEQ: [1, -2, 3.5, true, null, 'x', !t 5]
               MAP:
-                map: {1: a, true: b, ~: c, 1.5: d, 0x10: e, !k 2: f, [1, 2]: g, '1': h, <<: i}
+                map: {1: a, true: b, ~: c, 1.5: d, 0x10: e, !k 2: f, [1, 2]: g, '1': h, '<<': i}
             env:
               E1: 017
               E2: 1e3
@@ -1037,7 +1037,7 @@ mod tests {
         let tf: crate::ast::Taskfile = crate::yaml::from_str(&yaml).unwrap();
         assert_eq!(tf.version.as_deref(), Some("3.1"));
         let t = tf.tasks.get("build").unwrap();
-        assert_eq!(cache_checksum(t, "abc").unwrap(), "abc-14ea9dbc1e2459b7");
+        assert_eq!(cache_checksum(t, "abc").unwrap(), "abc-066eef20adee6f17");
         assert_eq!(fingerprint(t).unwrap(), "17b9784e4440d7ed");
     }
 

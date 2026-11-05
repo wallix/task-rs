@@ -510,6 +510,51 @@ tasks:
       - docker build -t {{ DOCKER_IMAGE }} .
 ```
 
+## Sharing settings between tasks
+
+Use `<<: *name` to inherit settings from a mapping anchored with `&name`.
+
+```yaml
+version: '3'
+
+tasks:
+  build:
+    <<: &rust
+      dir: src
+      sources: ['**/*.rs', Cargo.toml]
+      sandbox:
+        writes: [.cargo]
+    cmds:
+      - cargo build
+
+  test:
+    <<: *rust
+    cmds:
+      - cargo test
+```
+
+`test` runs in `src` with the same `sources` and `sandbox` as `build`.
+
+- Explicit keys win anywhere in the mapping. Merges are shallow, so a task
+  that sets `sandbox:` replaces the entire inherited `sandbox:` value.
+- Use `<<: [*a, *b]` to merge several mappings. The first mapping to supply
+  a key wins. Each source's own merges apply first.
+- Merged entries appear at the position of `<<`. This determines when merged
+  variables are evaluated relative to other entries in `vars:`.
+- A mapping accepts one merge key. Its value must be a mapping, an alias to
+  one, or a sequence of either. Quote `'<<'` or use `!!str` for a literal key.
+  An explicit `!!merge` tag also works on quoted `<<`.
+
+Task resolves merge keys in every mapping. Go Task also supports merges
+inside a task, an include or a variable's value. Directly under `tasks:`,
+`includes:`, `vars:`, `env:` or `matrix:`, Go Task reads `<<` as a name.
+Task also accepts a variable definition supplied by a merge
+(`{<<: {sh: …}}`), which Go Task rejects.
+
+Under `tasks:`, an explicit task overrides a merged task of the same name.
+Two explicit definitions still raise a duplicate-key error. Task cannot
+report a source line for a task supplied solely by a merge.
+
 ## Task directory
 
 By default, tasks will be executed in the directory where the Taskfile is

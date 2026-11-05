@@ -2202,3 +2202,25 @@ fn groups_are_numbered_as_entries_come() {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+/// The build inherits its directory and sources. The greeting uses merged
+/// variables and environment entries, including an explicit variable override.
+#[test]
+fn merge_keys_apply_to_taskfiles() {
+    let dir = stage("merge_keys");
+    let first = run(&dir, &["build"]);
+    assert!(first.ok(), "{}", first.combined());
+    let pwd = first.stdout.lines().last().unwrap_or_default();
+    assert!(pwd.ends_with("/src"), "{}", first.combined());
+    let second = run(&dir, &["build"]);
+    assert!(
+        second.combined().contains("is up to date"),
+        "{}",
+        second.combined()
+    );
+
+    let greet = run(&dir, &["greet"]);
+    assert!(greet.ok(), "{}", greet.combined());
+    assert_eq!(greet.stdout.lines().last(), Some("hello world"));
+    let _ = std::fs::remove_dir_all(&dir);
+}

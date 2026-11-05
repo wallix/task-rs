@@ -322,7 +322,13 @@ v3 are intentional.
   including Taskfile, as in Go Task.
 - `--status`, `--export-cache`, `--import-cache`, and self-update commands.
 - Native Jinja templating and an automated migration path from Go templates.
-- Duplicate YAML task keys are errors instead of last-definition-wins.
+- Go Task keeps the last of two explicit task definitions. Task reports a
+  duplicate-key error. An explicit task overrides a merged task of the same
+  name.
+- YAML merge keys (`<<: *anchor`) work directly under `tasks:`, `includes:`,
+  `vars:`, `env:` and `matrix:`, where Go Task reads `<<` as a name. A merge
+  can also supply a variable's definition (`{<<: {sh: …}}`), which Go Task
+  rejects.
 - `sandbox:` restricts a task's commands to its declared sources inside the
   root directory (Linux only: Landlock, or a seccomp fallback), to catch
   inputs missing from `sources`; `sandbox.writes` can name a called task whose

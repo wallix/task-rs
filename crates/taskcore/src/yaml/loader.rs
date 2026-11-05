@@ -10,6 +10,7 @@ use granit_parser::{
 };
 
 use super::error::{self, ErrorImpl, Mark};
+use super::merge::Merges;
 
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub(crate) enum ScalarStyle {
@@ -64,6 +65,9 @@ pub(crate) struct Document {
     pub(crate) error_mark: Option<Mark>,
     /// Where each quoted scalar starts, as a byte offset.
     pub(crate) quoted: Vec<usize>,
+    /// The merge keys' resolution, filled in while deserializing. Its cells
+    /// make a `Document` `!Sync`: one is decoded on a single thread.
+    pub(crate) merges: Merges,
 }
 
 /// The collection a node sits in, which decides where libyaml marks an
@@ -104,6 +108,7 @@ impl<'input> Loader<'input> {
             fixable: None,
             error_mark: None,
             quoted: Vec::new(),
+            merges: Merges::default(),
         };
         let mut frames: Vec<Frame> = Vec::new();
         let mut last_end = 0;

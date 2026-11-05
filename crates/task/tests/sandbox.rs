@@ -1336,3 +1336,21 @@ fn sh_entries_reach_nested_processes() {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+/// A task merging an anchored mapping (`<<: *base`) inherits its `sandbox:`.
+#[test]
+fn merged_sandbox_applies() {
+    for mode in ENFORCING.into_iter().filter(|m| available(m)) {
+        let dir = stage("merge_keys");
+        let r = run_with_env(&dir, &["cargo"], &[("TASK_SANDBOX", mode)]);
+        assert!(r.ok(), "{mode}: {}", r.combined());
+        assert_eq!(
+            std::fs::read_to_string(dir.join("src/.cargo/out")).unwrap(),
+            "built\n"
+        );
+        let r = run_with_env(&dir, &["escape"], &[("TASK_SANDBOX", mode)]);
+        assert!(!r.ok(), "{mode}: {}", r.combined());
+        assert!(!dir.join("escaped").exists(), "{mode}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

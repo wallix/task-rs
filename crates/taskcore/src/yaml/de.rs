@@ -6,6 +6,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::num::ParseIntError;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use serde::de::value::StrDeserializer;
@@ -13,9 +14,11 @@ use serde::de::{self, Deserialize, DeserializeSeed, Expected, IgnoredAny, Unexpe
 
 use super::error::{self, Error, ErrorImpl, Mark};
 use super::loader::{Document, Event, Fixable, Loader, Scalar, ScalarStyle};
+use super::merge::{Merges, Resolver};
 use super::path::Path;
 use super::reader;
 use super::reindent::Reindent;
+use super::value::Value;
 
 type Result<T, E = Error> = std::result::Result<T, E>;
 
@@ -66,6 +69,7 @@ impl Deserializer<'_> {
                     fixable: None,
                     error_mark: None,
                     quoted: Vec::new(),
+                    merges: Merges::default(),
                 };
                 return deserialize_document(&document, f);
             }
@@ -310,10 +314,7 @@ impl<'document> DeserializerFromEvents<'document> {
         &'anchor mut self,
         pos: &'anchor mut usize,
     ) -> Result<DeserializerFromEvents<'anchor>> {
-        *self.jumpcount = self.jumpcount.saturating_add(1);
-        if *self.jumpcount > self.document.events.len().saturating_mul(100) {
-            return Err(error::new(ErrorImpl::RepetitionLimitExceeded));
-        }
+        self.count_jump()?;
         match self.document.aliases.get(pos) {
             Some(found) => {
                 *pos = *found;
@@ -328,6 +329,55 @@ impl<'document> DeserializerFromEvents<'document> {
             }
             None => Err(de::Error::custom(format_args!("unresolved alias: {pos}"))),
         }
+    }
+
+    /// Counts a jump to an anchored node, or to a merged entry, against the
+    /// repetition limit.
+    fn count_jump(&mut self) -> Result<()> {
+        charge_jump(self.jumpcount, self.document.events.len())
+    }
+
+    /// The key events of the entries of the mapping starting at event
+    /// `start`, merge keys applied; `None` when it has no merge key.
+    fn merged_entries(&mut self, start: usize) -> Result<Option<Rc<[usize]>>> {
+        let document = self.document;
+        if document.error.is_some() {
+            // Skip merge resolution on an incomplete event stream.
+            return Ok(None);
+        }
+        let path = self.path;
+        let jumpcount = &mut *self.jumpcount;
+        let remaining_depth = self.remaining_depth;
+        // Charge each key read so repeated merges of a large mapping
+        // count toward the repetition limit.
+        let mut key = |at: usize| -> Result<Value> {
+            charge_jump(jumpcount, document.events.len())?;
+            let mut pos = at;
+            Value::deserialize(&mut DeserializerFromEvents {
+                document,
+                pos: &mut pos,
+                jumpcount: &mut *jumpcount,
+                path: Path::Unknown { parent: &path },
+                remaining_depth,
+                current_enum: None,
+            })
+        };
+        let fail = |at: usize, message: &str| -> Error {
+            let mark = document
+                .events
+                .get(at)
+                .map(|(_, mark)| *mark)
+                .unwrap_or_default();
+            error::fix_mark(de::Error::custom(message), mark, path)
+        };
+        Resolver {
+            events: &document.events,
+            aliases: &document.aliases,
+            merges: &document.merges,
+            key: &mut key,
+            fail: &fail,
+        }
+        .resolve(start)
     }
 
     fn ignore_any(&mut self) -> Result<()> {
@@ -372,18 +422,25 @@ impl<'document> DeserializerFromEvents<'document> {
         Ok(value)
     }
 
+    /// Visits the mapping whose start event was just consumed.
     fn visit_mapping<'de, V: Visitor<'de>>(&mut self, visitor: V, mark: Mark) -> Result<V::Value> {
+        let start = self.pos.saturating_sub(1);
+        let merged = self.merged_entries(start)?;
         let (value, len) = self.recursion_check(mark, |de| {
             let mut map = MapAccess {
                 empty: false,
                 de,
                 len: 0,
                 key: None,
+                merged: merged.clone(),
             };
             let value = visitor.visit_map(&mut map)?;
             Ok((value, map.len))
         })?;
-        self.end_mapping(len)?;
+        match merged {
+            Some(keys) => self.end_merged_mapping(start, keys.len(), len)?,
+            None => self.end_mapping(len)?,
+        }
         Ok(value)
     }
 
@@ -425,10 +482,24 @@ impl<'document> DeserializerFromEvents<'document> {
                 de: self,
                 len,
                 key: None,
+                merged: None,
             };
             while de::MapAccess::next_entry::<IgnoredAny, IgnoredAny>(&mut map)?.is_some() {}
             map.len
         };
+        self.mapping_end(total, len)
+    }
+
+    /// Steps past the end of the mapping starting at event `start`, of
+    /// `total` entries once merged, `len` of them visited.
+    fn end_merged_mapping(&mut self, start: usize, total: usize, len: usize) -> Result<()> {
+        if let Some(end) = self.document.merges.end_of(&self.document.events, start) {
+            *self.pos = end;
+        }
+        self.mapping_end(total, len)
+    }
+
+    fn mapping_end(&mut self, total: usize, len: usize) -> Result<()> {
         match self.next_event()? {
             Event::MappingEnd | Event::Void => {}
             _ => return Err(de::Error::custom("expected a MappingEnd event")),
@@ -505,6 +576,8 @@ struct MapAccess<'document, 'map> {
     de: &'map mut DeserializerFromEvents<'document>,
     len: usize,
     key: Option<&'document str>,
+    /// The key events to visit, in order, when the mapping merges others.
+    merged: Option<Rc<[usize]>>,
 }
 
 impl<'de> de::MapAccess<'de> for MapAccess<'_, '_> {
@@ -513,6 +586,13 @@ impl<'de> de::MapAccess<'de> for MapAccess<'_, '_> {
     fn next_key_seed<K: DeserializeSeed<'de>>(&mut self, seed: K) -> Result<Option<K::Value>> {
         if self.empty {
             return Ok(None);
+        }
+        if let Some(merged) = &self.merged {
+            let Some(&key) = merged.get(self.len) else {
+                return Ok(None);
+            };
+            *self.de.pos = key;
+            self.de.count_jump()?;
         }
         match self.de.peek_event()? {
             Event::MappingEnd | Event::Void => Ok(None),
@@ -1256,6 +1336,7 @@ impl<'de> de::Deserializer<'de> for &mut DeserializerFromEvents<'_> {
                         de: self,
                         len: 0,
                         key: None,
+                        merged: None,
                     })
                 } else {
                     Err(invalid_type(other, &visitor))
@@ -1360,4 +1441,14 @@ fn is_empty_node(event: &Event) -> bool {
         Event::Scalar(scalar) => scalar.value.is_empty() && scalar.style == ScalarStyle::Plain,
         _ => false,
     }
+}
+
+/// Counts one jump against the repetition limit of a document of `events`
+/// events.
+fn charge_jump(jumpcount: &mut usize, events: usize) -> Result<()> {
+    *jumpcount = jumpcount.saturating_add(1);
+    if *jumpcount > events.saturating_mul(100) {
+        return Err(error::new(ErrorImpl::RepetitionLimitExceeded));
+    }
+    Ok(())
 }

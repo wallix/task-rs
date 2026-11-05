@@ -381,13 +381,28 @@ struct DuplicateKeyError<'a> {
 
 impl Display for DuplicateKeyError<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("duplicate entry ")?;
-        match self.entry.key() {
-            Value::Null => f.write_str("with null key"),
-            Value::Bool(boolean) => write!(f, "with key `{boolean}`"),
-            Value::Number(number) => write!(f, "with key {number}"),
-            Value::String(string) => write!(f, "with key {string:?}"),
-            Value::Sequence(_) | Value::Mapping(_) | Value::Tagged(_) => f.write_str("in YAML map"),
+        write_duplicate_key(f, self.entry.key())
+    }
+}
+
+/// The message for a mapping that sets `key` twice.
+pub(crate) fn duplicate_key_message(key: &Value) -> String {
+    struct Message<'a>(&'a Value);
+    impl Display for Message<'_> {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            write_duplicate_key(f, self.0)
         }
+    }
+    Message(key).to_string()
+}
+
+fn write_duplicate_key(f: &mut fmt::Formatter<'_>, key: &Value) -> fmt::Result {
+    f.write_str("duplicate entry ")?;
+    match key {
+        Value::Null => f.write_str("with null key"),
+        Value::Bool(boolean) => write!(f, "with key `{boolean}`"),
+        Value::Number(number) => write!(f, "with key {number}"),
+        Value::String(string) => write!(f, "with key {string:?}"),
+        Value::Sequence(_) | Value::Mapping(_) | Value::Tagged(_) => f.write_str("in YAML map"),
     }
 }

@@ -1,6 +1,7 @@
 //! Parity with serde_yaml_ng: expectations are what serde_yaml_ng 0.10
 //! produced for the same input, except syntax errors (worded and sometimes
-//! positioned differently) and the cases in `deliberate_divergences_from_go`.
+//! positioned differently), merge keys (kept literal by serde_yaml_ng) and
+//! the cases in `deliberate_divergences_from_go`.
 
 use serde::Deserialize;
 
@@ -126,12 +127,79 @@ fn integers_past_64_bits_are_errors() {
 }
 
 #[test]
-fn merge_keys_stay_literal() {
+fn merge_keys_apply() {
     let doc = parse("base: &b {x: 1}\nc:\n  <<: *b\n  y: 2\n");
     let c = get(&doc, "c");
     assert_eq!(
         format!("{c:?}"),
-        r#"Mapping {"<<": Mapping {"x": Number(1)}, "y": Number(2)}"#
+        r#"Mapping {"x": Number(1), "y": Number(2)}"#
+    );
+    // Into a struct, a merged field counts once and an explicit one wins.
+    #[derive(Debug, Deserialize, PartialEq)]
+    #[serde(deny_unknown_fields)]
+    struct Task {
+        dir: String,
+        cmds: Vec<String>,
+    }
+    let task: Task = from_str("{<<: {dir: a, cmds: [x]}, dir: b}").unwrap();
+    assert_eq!(
+        task,
+        Task {
+            dir: "b".to_string(),
+            cmds: vec!["x".to_string()],
+        }
+    );
+    // A merged entry's errors point into the merged mapping.
+    #[derive(Debug, Deserialize)]
+    #[allow(dead_code)]
+    struct File {
+        base: Task,
+        t: Task,
+    }
+    assert_eq!(
+        from_str::<File>("base: &b {dir: d, cmds: {}}\nt: {<<: *b}\n")
+            .unwrap_err()
+            .to_string(),
+        "base.cmds: invalid type: map, expected a sequence at line 1 column 25"
+    );
+    #[derive(Debug, Deserialize)]
+    #[allow(dead_code)]
+    struct Merging {
+        t: Task,
+    }
+    assert_eq!(
+        from_str::<Merging>("base: &b {dir: [x], cmds: [1]}\nt: {<<: *b}\n")
+            .unwrap_err()
+            .to_string(),
+        "t.dir: invalid type: sequence, expected a string at line 1 column 16"
+    );
+}
+
+#[test]
+fn merge_expansion_is_limited() {
+    // Each level merges the previous one into nine mappings.
+    let mut yaml = String::from("a: &a {x: x, y: y}\n");
+    let mut prev = 'a';
+    for name in ['b', 'c', 'd', 'e', 'f', 'g', 'h', 'i'] {
+        let entries: Vec<String> = (0..9).map(|i| format!("k{i}: {{<<: *{prev}}}")).collect();
+        yaml.push_str(&format!("{name}: &{name} {{{}}}\n", entries.join(", ")));
+        prev = name;
+    }
+    assert_eq!(error(&yaml), "repetition limit exceeded");
+    // One wide mapping merged many times over is limited too.
+    let keys: Vec<String> = (0..500).map(|i| format!("k{i}: {i}")).collect();
+    let aliases = vec!["*a"; 500].join(", ");
+    let yaml = format!("a: &a {{{}}}\nb: {{<<: [{aliases}]}}\n", keys.join(", "));
+    assert_eq!(error(&yaml), "repetition limit exceeded");
+    // A mapping cannot merge itself, and merging one it sits in recurses
+    // until the depth limit.
+    assert_eq!(
+        error("a: &a {<<: *a}\n"),
+        "a: recursive map merge at line 1 column 4"
+    );
+    assert_eq!(
+        error("a: &a\n  b: {<<: *a}\n"),
+        "recursion limit exceeded at line 2 column 6"
     );
 }
 

@@ -2,10 +2,10 @@
 //! values render in templates and through the emitter, and the wording of
 //! decode errors. Expectations are what serde_yaml_ng 0.10 produced, odd
 //! cases included, which the granit-parser port reproduces: decoded values
-//! feed fingerprint checksums and template output. Only syntax errors changed
-//! with the port: they are worded and sometimes positioned differently (an
-//! unclosed bracket or quote is reported where it opens); decode errors keep
-//! their positions.
+//! feed fingerprint checksums and template output. Task resolves merge keys
+//! that serde_yaml_ng left literal. The parser port changed syntax error
+//! wording and some positions. An unclosed bracket or quote points to its
+//! opening character. Decode errors retain their positions.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -211,14 +211,90 @@ fn rejected_scalars_are_pinned() {
 
 /// Collections, merges, block scalars and keys → value (or error message).
 const DOCUMENTS: &[(&str, Result<&str, &str>)] = &[
-    // Merge keys are not applied: `<<` stays an ordinary string key.
+    // Merge keys: explicit keys win, then the first merged mapping to set a
+    // key; merged entries take the place of the `<<` entry.
     (
         "base: &base {a: 1, b: 2}\nv:\n  <<: *base\n  b: 3\n",
-        Ok(r#"{str:"<<" => {str:"a" => num:1, str:"b" => num:2}, str:"b" => num:3}"#),
+        Ok(r#"{str:"a" => num:1, str:"b" => num:3}"#),
     ),
     (
         "a: &a {x: 1}\nb: &b {y: 2}\nv:\n  <<: [*a, *b]\n  w: 0\n",
-        Ok(r#"{str:"<<" => [{str:"x" => num:1}, {str:"y" => num:2}], str:"w" => num:0}"#),
+        Ok(r#"{str:"x" => num:1, str:"y" => num:2, str:"w" => num:0}"#),
+    ),
+    (
+        "a: &a {k: 1, x: 1}\nb: &b {k: 2, y: 2}\nv: {<<: [*a, *b]}\n",
+        Ok(r#"{str:"k" => num:1, str:"x" => num:1, str:"y" => num:2}"#),
+    ),
+    (
+        "base: &base {a: 1}\nv: {b: 2, <<: *base, c: 3}\n",
+        Ok(r#"{str:"b" => num:2, str:"a" => num:1, str:"c" => num:3}"#),
+    ),
+    // A merged mapping's own merges apply first.
+    (
+        "a: &a {x: 1, y: 1}\nb: &b {<<: *a, y: 2}\nv: {<<: *b, z: 3}\n",
+        Ok(r#"{str:"x" => num:1, str:"y" => num:2, str:"z" => num:3}"#),
+    ),
+    // Inline mappings merge too, and the merge is shallow.
+    (
+        "v: {<<: [{a: {x: 1}}, {b: 2}], a: {y: 2}}\n",
+        Ok(r#"{str:"b" => num:2, str:"a" => {str:"y" => num:2}}"#),
+    ),
+    ("v: {<<: []}\n", Ok("{}")),
+    // Keys compare as decoded values.
+    (
+        "base: &base {1: a, '1': b}\nv: {<<: *base, 0x1: c}\n",
+        Ok(r#"{str:"1" => str:"b", num:1 => str:"c"}"#),
+    ),
+    // Untagged quoted `<<` is literal. With `!!merge`, quoting is allowed.
+    ("v: {!!merge '<<': {a: 1}}\n", Ok(r#"{str:"a" => num:1}"#)),
+    (
+        "v: {'<<': {a: 1}, \"<<\": 2}\n",
+        Err(r#"v: duplicate entry with key "<<" at line 1 column 4"#),
+    ),
+    (
+        "v: {'<<': {a: 1}}\n",
+        Ok(r#"{str:"<<" => {str:"a" => num:1}}"#),
+    ),
+    ("v: {! <<: {a: 1}}\n", Ok(r#"{str:"a" => num:1}"#)),
+    // Only mappings merge, and only once per mapping; explicit keys stay
+    // checked for duplicates.
+    (
+        "v: {<<: 1}\n",
+        Err("v: map merge requires map or sequence of maps as the value at line 1 column 9"),
+    ),
+    (
+        "v: {<<: [{a: 1}, [b]]}\n",
+        Err("v: map merge requires map or sequence of maps as the value at line 1 column 18"),
+    ),
+    (
+        "s: &s [a]\nv: {<<: *s}\n",
+        Err("v: map merge requires map or sequence of maps as the value at line 2 column 9"),
+    ),
+    (
+        "v:\n  <<:\n  a: 1\n",
+        Err("v: map merge requires map or sequence of maps as the value at line 2 column 6"),
+    ),
+    (
+        "v: {<<: {a: 1}, <<: {b: 2}}\n",
+        Err(r#"v: duplicate entry with key "<<" at line 1 column 4"#),
+    ),
+    (
+        "v: {<<: {b: 1}, a: 1, a: 2}\n",
+        Err(r#"v: duplicate entry with key "a" at line 1 column 4"#),
+    ),
+    // A merged mapping is checked for duplicates even when nothing else
+    // decodes it.
+    (
+        "v: {<<: {a: 1, a: 2}}\n",
+        Err(r#"v: duplicate entry with key "a" at line 1 column 9"#),
+    ),
+    (
+        "v: {<<: [{b: 1}, {a: 1, a: 2}]}\n",
+        Err(r#"v: duplicate entry with key "a" at line 1 column 18"#),
+    ),
+    (
+        "v: {<<: {<<: {b: 1}, a: 1, a: 2}}\n",
+        Err(r#"v: duplicate entry with key "a" at line 1 column 9"#),
     ),
     ("a: &x 007\nv: *x\n", Ok(r#"str:"007""#)),
     // Explicit core collection tags vanish; local tags wrap the collection.
@@ -328,12 +404,44 @@ fn taskfile_level_resolution_is_pinned() {
         decode("version: '3'\nvars:\n  16: a\n  0x10: b\n").unwrap_err(),
         "task: Failed to decode Taskfile: vars: duplicate entry with key 16 at line 3 column 3"
     );
-    // A merge key inside a `map:` variable is kept literally.
+    // Merge keys apply inside a `map:` variable, and to `vars:` itself.
     let tf = decode("version: '3'\nvars:\n  X: {map: {<<: {a: 1}, b: 2}}\n").unwrap();
     assert_eq!(
         describe(tf.vars.get("X").unwrap().value.as_ref().unwrap()),
-        r#"{str:"<<" => {str:"a" => num:1}, str:"b" => num:2}"#
+        r#"{str:"a" => num:1, str:"b" => num:2}"#
     );
+    let tf = decode("version: '3'\nvars:\n  <<: {A: a}\n  B: b\n").unwrap();
+    let names: Vec<&str> = tf.vars.keys().map(String::as_str).collect();
+    assert_eq!(names, ["A", "B"]);
+    // Merged variables take the place of the `<<` entry, in order.
+    let tf = decode("version: '3'\nvars:\n  A: a\n  <<: {B: b, C: c}\n  D: d\n").unwrap();
+    let names: Vec<&str> = tf.vars.keys().map(String::as_str).collect();
+    assert_eq!(names, ["A", "B", "C", "D"]);
+    // A merge can supply the variable's type and value.
+    let tf = decode("version: '3'\nvars:\n  X: {<<: {sh: echo hi}}\n").unwrap();
+    assert_eq!(tf.vars.get("X").unwrap().sh.as_deref(), Some("echo hi"));
+
+    // Directly under `tasks:`, a task the file defines wins over a merged one.
+    let tf = decode(
+        "version: '3'\ntasks:\n  <<: {a: {desc: merged}, b: {desc: merged}}\n  a: {desc: own}\n",
+    )
+    .unwrap();
+    assert_eq!(tf.tasks.get("a").unwrap().desc, "own");
+    assert_eq!(tf.tasks.get("b").unwrap().desc, "merged");
+    // Merges can supply include names and matrix axes.
+    let tf = decode("version: '3'\nincludes:\n  <<: {lib: ./lib.yml}\n").unwrap();
+    assert!(tf.includes.get("lib").is_some());
+    let tf = decode(
+        "version: '3'\ntasks:\n  t:\n    cmds:\n      - cmd: echo\n        for: {matrix: {<<: {A: [1]}, B: [2]}}\n",
+    )
+    .unwrap();
+    let matrix = tf.tasks.get("t").unwrap().cmds[0]
+        .for_
+        .as_ref()
+        .and_then(|f| f.matrix.as_ref())
+        .unwrap();
+    let keys: Vec<&str> = matrix.keys().map(String::as_str).collect();
+    assert_eq!(keys, ["A", "B"]);
 }
 
 /// Template output of decoded values. Both dialects render the same text: a

@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- **Tasks can share settings with YAML merge keys.** `<<: *base` supplies
+  missing entries from `&base` in a task, an include or a variable's `map:`
+  value, as in Go Task. Earlier releases treated `<<` as a literal key and
+  silently ignored inherited settings such as `dir`, `sources` and `sandbox`.
+  Tasks whose fingerprint inputs change may rebuild once. Unlike Go Task,
+  merges also work directly under `tasks:`, `includes:`, `vars:`, `env:` and
+  `matrix:`, and can supply a variable's entire definition.
+
 ## v4.15.0 - 2026-12-07
 
 - **`sources` and `sandbox.reads` accept `sh:` entries.** Use a command to
