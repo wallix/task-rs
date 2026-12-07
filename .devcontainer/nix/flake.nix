@@ -5,8 +5,9 @@
   # Static-musl releases need:
   #   - Rust with the host arch's musl target, clippy and rustfmt. ./update.sh keeps the
   #     inline channel in sync with rust-toolchain.toml; see rustToolchain below.
-  #   - musl cross gcc/binutils for ring and zstd-sys's vendored C, and host gcc for
-  #     build scripts and proc-macros. .cargo/config.toml selects the compilers.
+  #   - musl cross gcc/binutils for the C that ring (and, in tests, zstd-sys)
+  #     vendors, and host gcc for build scripts and proc-macros.
+  #     .cargo/config.toml selects the compilers.
   #   - GNU coreutils, bash, sed, grep, find and diff for the test corpus; git,
   #     ca-certificates and cargo-audit for audit.sh.
   #

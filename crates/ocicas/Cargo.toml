@@ -16,7 +16,8 @@ description.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 fastcdc.workspace = true
-zstd.workspace = true
+zstd-codec.workspace = true
+zstd-codec-cpu.workspace = true
 sha2.workspace = true
 oci-client.workspace = true
 reqwest.workspace = true
@@ -36,6 +37,8 @@ libc.workspace = true
 # `rustls-no-provider` (the `task` binary installs the ring provider at
 # startup) — so a test has to install it too before building one.
 rustls.workspace = true
+# The reference zstd codec, for test fixtures.
+zstd.workspace = true
 
 [lints]
 workspace = true

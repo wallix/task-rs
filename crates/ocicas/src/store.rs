@@ -926,10 +926,9 @@ fn cas_write(dir: &Path, codec: Codec, digest: &str, data: &[u8]) -> Result<()> 
 /// A chunk held in both forms is read from the first that verifies, and a
 /// form that cannot be read (its directory is a link, say) does not hide the
 /// other. Only an entry found corrupt is removed: malformed, over the limit or
-/// of another digest. One that could not be read for want of memory or for an
-/// I/O error stays. The removal is best-effort: it can race a concurrent pull
-/// replacing the entry and unlink the new file, which is then fetched again,
-/// and its failing leaves the error of the read as it is.
+/// of another digest. Filesystem I/O errors leave the entry in place.
+/// Best-effort removal can unlink a concurrent pull's replacement, which
+/// is then fetched again. A removal failure preserves the read error.
 fn read_cas(dir: &Path, digest: &str, frame: &mut Vec<u8>) -> Result<Vec<u8>> {
     let hex = cas_hex(digest)?;
     let mut failed = None;
@@ -994,14 +993,8 @@ fn read_cas_entry(
             if frame.len() > MAX_CHUNK_BLOB {
                 return Err(Error::format("frame is larger than a chunk blob"));
             }
-            match zstd_decode_chunk_into(frame, MAX_CHUNK_BLOB, &mut data) {
-                Ok(()) => {}
-                // Not the entry's fault: it may decode the next time.
-                Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::OutOfMemory => {
-                    return Err(Error::Io(e));
-                }
-                Err(e) => return Err(Error::format(restore::message(&e))),
-            }
+            zstd_decode_chunk_into(frame, MAX_CHUNK_BLOB, &mut data)
+                .map_err(|e| Error::format(restore::message(&e)))?;
         }
     }
     Ok(Some(data))
@@ -1459,33 +1452,6 @@ mod tests {
             cas_write(&dir, codec, &digest, &entry).unwrap();
             assert!(read(&dir, &digest).unwrap() == raw, "{codec:?}");
         }
-    }
-
-    /// A frame that could not be decoded for want of memory stays: it is read
-    /// once there is some.
-    #[test]
-    fn cas_keeps_a_frame_it_had_no_memory_to_decode() {
-        let dir = TempDir::new("nomemory");
-        let raw = crate::zctx::tests::sample(300_000, 1);
-        let digest = sha256_hex(&raw);
-        let hex = digest_hex(&digest).unwrap();
-        cas_write(
-            &dir,
-            Codec::Zstd,
-            &digest,
-            &zstd::bulk::compress(&raw, 3).unwrap(),
-        )
-        .unwrap();
-
-        crate::zctx::tests::OUT_OF_MEMORY.set(true);
-        let error = read(&dir, &digest).unwrap_err();
-        crate::zctx::tests::OUT_OF_MEMORY.set(false);
-        let Error::Io(error) = error else {
-            panic!("{error}");
-        };
-        assert_eq!(error.kind(), std::io::ErrorKind::OutOfMemory);
-        assert!(dir.join("zstd").join(hex).exists());
-        assert_eq!(read(&dir, &digest).unwrap(), raw);
     }
 
     /// Pulls that fill a new store at once each find or make the directory of
@@ -1993,7 +1959,7 @@ mod tests {
                     Some("zstd"),
                     &crate::zctx::tests::frame_with_window(&raw, 26),
                 ),
-                "byte window",
+                "zstd window larger than the limit",
             ),
             (
                 "more than a chunk blob holds",

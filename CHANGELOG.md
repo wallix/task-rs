@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- **Cache compression and decompression use safe Rust.** `task` no longer
+  links libzstd. Registries without transparent-zstd receive a chunk once
+  more if its compressed bytes change. Registries that use uncompressed
+  chunk digests, including every `vk:` cache, continue to reuse those chunks.
+  Existing entries remain readable.
+
 ## v4.14.0 - 2026-11-24
 
 - **A `vk:` cache requires vk-registry's transparent-zstd mode.** When the

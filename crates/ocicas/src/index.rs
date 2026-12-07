@@ -20,10 +20,10 @@ use crate::zctx;
 /// read (the cache treats them as misses and overwrites them).
 pub const INDEX_VERSION: i64 = 2;
 
-/// zstd level. Part of the format only weakly: a different level yields
-/// different compressed bytes, which costs deduplication misses against older
-/// entries, never correctness.
-pub(crate) const ZSTD_LEVEL: i32 = 3;
+/// Indexes still record libzstd level 3. The encoder uses `Better`.
+/// Changing the level can change compressed chunk digests and cost
+/// deduplication hits. Readers ignore the recorded level.
+const ZSTD_LEVEL: i64 = 3;
 
 /// Artifact and blob media types identifying the format on the registry.
 pub const ARTIFACT_TYPE: &str = "application/vnd.wallix.cas.v2";
@@ -138,7 +138,7 @@ impl Index {
             },
             compression: Compression {
                 algo: "zstd".to_string(),
-                level: ZSTD_LEVEL as i64,
+                level: ZSTD_LEVEL,
             },
             transparent: false,
             chunks: Vec::new(),
@@ -255,9 +255,8 @@ pub(crate) fn safe_rel_path(p: &str) -> bool {
         && crate::restore::components(p, false).is_ok()
 }
 
-/// Encode `raw` as one frame at [`ZSTD_LEVEL`] on a pooled context. Its bytes
-/// must match `zstd::bulk::compress(raw, ZSTD_LEVEL)`: the digest of a
-/// compressed chunk is taken over them.
+/// Encode `raw` as one frame using a pooled context.
+/// `compressed_bytes_are_pinned` checks the digest of the resulting bytes.
 pub(crate) fn zstd_frame(raw: &[u8]) -> Result<Vec<u8>> {
     Ok(zctx::compress(raw)?)
 }
@@ -270,7 +269,7 @@ pub(crate) fn zstd_frame_into(raw: &[u8], frame: &mut Vec<u8>) -> Result<()> {
 
 /// Decode `frames` like `zstd::stream::read::Decoder` using the context pool.
 pub(crate) fn zstd_reader(frames: &[u8]) -> std::io::Result<impl Read + '_> {
-    zctx::decoder_buffered(frames)
+    zctx::decoder(frames)
 }
 
 /// Decode a zstd frame, capping the output at `max` bytes so a bomb fails
@@ -458,7 +457,7 @@ mod tests {
                     {
                         let raw = crate::zctx::tests::sample(len, t * 16 + i as u64);
                         let frame = zstd_frame(&raw).unwrap();
-                        assert_eq!(frame, zstd::bulk::compress(&raw, ZSTD_LEVEL).unwrap());
+                        assert_eq!(frame, crate::zctx::tests::fresh_frame(&raw));
                         let decode =
                             |frame: &[u8], max: usize| zstd_decode_bounded(frame, max).ok();
                         assert_eq!(decode(&frame, len), Some(raw.clone()));

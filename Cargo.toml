@@ -21,6 +21,10 @@ strip = true
 lto = "thin"
 codegen-units = 1
 
+# Keep whole-chunk zstd tests practical in debug builds.
+[profile.dev.package.zstd-codec]
+opt-level = 3
+
 # Deny-lints applied to every workspace member (each crate opts in with
 # `[lints] workspace = true`). arithmetic_side_effects is allowed inside tests
 # via `#[cfg_attr(test, allow(...))]` at the call sites that need it.
@@ -93,11 +97,14 @@ clap = { version = "4", features = ["derive", "env", "string"] }
 # of the dedup cache format. Kept in step with virtkit's pins (the eventual
 # merge target). No stdlib equivalent; the chunk boundaries and the
 # compressed/hashed bytes are part of the on-registry format.
-# `with-rust-allocator` gives zstd contexts Rust's global allocator instead of
-# the C runtime's malloc, as virtkit's pin does. The feature enables
-# zstd-safe's `experimental` API. No workspace code calls it directly.
 fastcdc = "5"
-zstd = { version = "0.14.4", features = ["with-rust-allocator"] }
+# Safe Rust zstd with x86-64-v3 loops on supported CPUs. Registries that
+# hash compressed chunks depend on stable frame bytes. The
+# `compressed_bytes_are_pinned` test checks their digests.
+zstd-codec = "0.10.1"
+zstd-codec-cpu = "0.10.1"
+# Tests use libzstd to write fixtures and check zstd-codec frames.
+zstd = "0.14.4"
 sha2 = "0.11"
 # Fast non-cryptographic hashing (xxHash3) for the file-content fingerprint and
 # task-identity hashes — the cache hot path. Not security-sensitive; matches the

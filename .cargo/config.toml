@@ -1,8 +1,9 @@
-# ring (rustls' crypto backend) and zstd-sys compile C in their build scripts. The build
-# image (.devcontainer/Dockerfile) carries two compilers: the host glibc gcc cargo needs
-# for build scripts and proc-macros, and a musl cross gcc for the target. cc-rs would look
-# for `musl-gcc`; name the cross tools it should use instead, and (below) make the same
-# cross gcc rustc's linker driver so no musl link ever goes through the host cc.
+# The build scripts for ring (the rustls crypto backend) and the test-only
+# zstd-sys compile C.
+# The build image (.devcontainer/Dockerfile) provides host glibc GCC for
+# build scripts and proc macros, and a musl cross GCC for the target.
+# Set cc-rs's target tools explicitly and use the same cross GCC as rustc's
+# linker.
 #
 # Both release architectures are declared. Native Linux builds need only the
 # runner's cross tools.
