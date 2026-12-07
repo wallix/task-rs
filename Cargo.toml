@@ -15,10 +15,12 @@ homepage = "https://github.com/wallix/task-rs"
 description = "A Rust reimplementation of the Task runner (WALLIX fork), drop-in compatible with Taskfile v3"
 
 # Smaller, faster, more deterministic release binaries: cross-crate inlining +
-# dead-code elimination (thin LTO, one codegen unit) and symbol stripping.
+# dead-code elimination (fat LTO, one codegen unit) and symbol stripping. Fat LTO
+# combines crates into one LLVM module so LLVM can merge identical generic
+# functions.
 [profile.release]
 strip = true
-lto = "thin"
+lto = "fat"
 codegen-units = 1
 
 # Keep whole-chunk zstd tests practical in debug builds.
