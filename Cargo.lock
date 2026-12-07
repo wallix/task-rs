@@ -2656,6 +2656,7 @@ dependencies = [
  "anyhow",
  "clap",
  "flate2",
+ "libc",
  "ocicas",
  "reqwest",
  "serde",

@@ -157,7 +157,7 @@ fn the_third_interrupt_forces_shutdown_and_stops_the_commands() {
 
     // Delivered to the whole group, as a terminal's Ctrl-C is.
     for _ in 0..3 {
-        signal_group(&child, "INT");
+        signal_group(&child, libc::SIGINT);
         std::thread::sleep(std::time::Duration::from_millis(250));
     }
     let o = child.wait_with_output().expect("wait for task");
@@ -196,19 +196,36 @@ fn the_third_interrupt_forces_shutdown_and_stops_the_commands() {
 #[cfg(unix)]
 #[test]
 fn signals_are_handled_while_a_prompt_waits() {
+    use std::io::Read;
+
     let dir = stage("stop_on_cancel");
     // stdin is a pipe nothing is ever written to, so the prompt waits for good.
-    let child = spawn_in_own_group_with_stdin(&dir, "guarded");
-    // The prompt is asked once its dependency has run, so this is the run
-    // sitting at the prompt rather than a guess at how long getting there takes.
-    wait_for(&dir.join("at_prompt.txt"));
+    let mut child = spawn_in_own_group_with_stdin(&dir, "guarded");
+    // Signal once the prompt is on stderr, so no command is left for the
+    // interrupt to stop.
+    let mut stderr = child.stderr.take().expect("piped stderr");
+    let (prompted, at_prompt) = std::sync::mpsc::channel();
+    let reader = std::thread::spawn(move || {
+        let mut all = Vec::new();
+        let mut buf = [0u8; 4096];
+        while let Ok(n @ 1..) = stderr.read(&mut buf) {
+            all.extend_from_slice(&buf[..n]);
+            if all.windows(7).any(|w| w == b"really?") {
+                let _ = prompted.send(());
+            }
+        }
+        String::from_utf8_lossy(&all).into_owned()
+    });
+    at_prompt
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .expect("the run never reached its prompt");
 
     for _ in 0..3 {
-        signal_group(&child, "INT");
+        signal_group(&child, libc::SIGINT);
         std::thread::sleep(std::time::Duration::from_millis(250));
     }
     let o = child.wait_with_output().expect("wait for task");
-    let err = String::from_utf8_lossy(&o.stderr).into_owned();
+    let err = reader.join().expect("read stderr");
     let out = String::from_utf8_lossy(&o.stdout).into_owned();
 
     assert_eq!(
@@ -249,7 +266,7 @@ fn one_interrupt_is_only_reported() {
     let child = spawn_in_own_group(&dir, "stubborn");
     wait_for(&dir.join("started.txt"));
 
-    signal_pid(&child, "INT");
+    signal_pid(&child, libc::SIGINT);
     let o = child.wait_with_output().expect("wait for task");
     let out = String::from_utf8_lossy(&o.stdout).into_owned();
     let err = String::from_utf8_lossy(&o.stderr).into_owned();
@@ -279,7 +296,7 @@ fn one_sigterm_stops_the_run_and_its_commands() {
     let child = spawn_in_own_group(&dir, "stubborn");
     wait_for(&dir.join("started.txt"));
 
-    signal_pid(&child, "TERM");
+    signal_pid(&child, libc::SIGTERM);
     let o = child.wait_with_output().expect("wait for task");
     let out = String::from_utf8_lossy(&o.stdout).into_owned();
     let err = String::from_utf8_lossy(&o.stderr).into_owned();
@@ -331,28 +348,30 @@ fn spawn_signalable(dir: &Path, task: &str, stdin: std::process::Stdio) -> std::
 
 // Sends `signal` to the child's whole process group, as a terminal would.
 #[cfg(unix)]
-fn signal_group(child: &std::process::Child, signal: &str) {
-    // `-s` and `--`: the negative pid is the process group, not an option.
-    let status = std::process::Command::new("kill")
-        .arg("-s")
-        .arg(signal)
-        .arg("--")
-        .arg(format!("-{}", child.id()))
-        .status()
-        .expect("run kill");
-    assert!(status.success(), "could not signal the task process group");
+fn signal_group(child: &std::process::Child, signal: libc::c_int) {
+    send(child, true, signal);
 }
 
 // Sends `signal` to the task process alone, as a supervisor does.
 #[cfg(unix)]
-fn signal_pid(child: &std::process::Child, signal: &str) {
-    let status = std::process::Command::new("kill")
-        .arg("-s")
-        .arg(signal)
-        .arg(child.id().to_string())
-        .status()
-        .expect("run kill");
-    assert!(status.success(), "could not signal the task process");
+fn signal_pid(child: &std::process::Child, signal: libc::c_int) {
+    send(child, false, signal);
+}
+
+// procps-ng 4.0.6 rejects `kill -s INT -- -PGID`.
+#[cfg(unix)]
+fn send(child: &std::process::Child, group: bool, signal: libc::c_int) {
+    let pid = libc::pid_t::try_from(child.id()).expect("pid fits pid_t");
+    let target = if group { -pid } else { pid };
+    // SAFETY: The child has not been reaped and leads its process group.
+    // Both targets are integer IDs, and kill(2) takes no pointers.
+    let rc = unsafe { libc::kill(target, signal) };
+    assert_eq!(
+        rc,
+        0,
+        "could not signal {target}: {}",
+        std::io::Error::last_os_error()
+    );
 }
 
 // Waits for a file the running command creates, so a signal cannot arrive before
@@ -381,7 +400,7 @@ fn a_second_interrupt_is_passed_to_the_commands() {
 
     // Twice: the first is only reported, the second is relayed.
     for _ in 0..2 {
-        signal_pid(&child, "INT");
+        signal_pid(&child, libc::SIGINT);
         std::thread::sleep(std::time::Duration::from_millis(250));
     }
     let o = child.wait_with_output().expect("wait for task");
@@ -413,7 +432,7 @@ fn a_watch_task_still_dies_on_sigterm() {
     let mut child = spawn_in_own_group(&dir, "watched");
     // Let the watch loop reach its blocking receive.
     std::thread::sleep(std::time::Duration::from_millis(750));
-    signal_pid(&child, "TERM");
+    signal_pid(&child, libc::SIGTERM);
 
     // Waited with a deadline rather than `wait_with_output`: the bug this
     // guards leaves the process deaf to the signal, and a hang is a worse
@@ -963,7 +982,7 @@ fn watch_follows_a_templated_deferred_call() {
             break;
         }
     }
-    signal_pid(&child, "TERM");
+    signal_pid(&child, libc::SIGTERM);
     let o = child.wait_with_output().expect("wait for task");
     let out = format!(
         "{}{}",
