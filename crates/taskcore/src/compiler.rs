@@ -142,6 +142,8 @@ pub enum GlobCommandError {
     /// It printed a `value:` line, which `sources` reads as a checksum value
     /// rather than a pattern.
     ValueLine(String),
+    /// It printed an `exclude:` line without a pattern.
+    EmptyExclude,
 }
 
 impl std::fmt::Display for GlobCommandError {
@@ -171,6 +173,7 @@ impl std::fmt::Display for GlobCommandError {
             Self::NotUtf8 => write!(f, "the command's output is not UTF-8"),
             Self::Empty => write!(f, "the command printed no pattern"),
             Self::ValueLine(line) => write!(f, "the command printed {line:?}, not a pattern"),
+            Self::EmptyExclude => write!(f, "the command printed `exclude:` without a pattern"),
         }
     }
 }
@@ -626,14 +629,19 @@ impl Compiler {
                     })?;
                 let output = String::from_utf8(stdout.into_bytes())
                     .map_err(|_| GlobCommandError::NotUtf8)?;
-                let mut globs: Vec<String> = output
-                    .lines()
-                    .map(str::trim)
-                    .filter(|line| !line.is_empty())
-                    .map(str::to_string)
-                    .collect();
-                if let Some(line) = globs.iter().find(|g| g.starts_with("value:")) {
-                    return Err(GlobCommandError::ValueLine(line.clone()));
+                let mut globs = Vec::new();
+                for line in output.lines().map(str::trim).filter(|l| !l.is_empty()) {
+                    if line.starts_with("value:") {
+                        return Err(GlobCommandError::ValueLine(line.to_string()));
+                    }
+                    // Keep the prefix so nested tasks can recognize inherited exclusions.
+                    globs.push(match line.strip_prefix(EXCLUDE_PREFIX) {
+                        Some(pattern) => match pattern.trim_start() {
+                            "" => return Err(GlobCommandError::EmptyExclude),
+                            pattern => format!("{EXCLUDE_PREFIX}{pattern}"),
+                        },
+                        None => line.to_string(),
+                    });
                 }
                 globs.sort_unstable();
                 globs.dedup();
@@ -732,6 +740,14 @@ pub(crate) fn set_pending_checksum(vars: &mut Vars) {
             ..Default::default()
         },
     );
+}
+
+const EXCLUDE_PREFIX: &str = "exclude:";
+
+/// Strips the exclusion prefix from a [`Compiler::glob_command`] result.
+/// Returns `None` for an include.
+pub fn exclude_pattern(printed: &str) -> Option<&str> {
+    printed.strip_prefix(EXCLUDE_PREFIX)
 }
 
 /// Splits a `KEY=VALUE` list into `(name, value)` pairs for the shell.
@@ -982,6 +998,40 @@ mod tests {
             .unwrap();
         assert_eq!(globs, ["a"]);
         assert_eq!(cached(&c), 1);
+    }
+
+    /// Printed exclusions retain their prefix and require a nonblank pattern.
+    #[tokio::test]
+    async fn glob_command_reads_exclude_lines() {
+        let c = compiler(Vars::new(), Vars::new());
+        let mut logger = silent_logger();
+        let dir = std::env::temp_dir();
+        let globs = c
+            .glob_command(
+                "sources",
+                "printf 'b/**\\nexclude:  b/x \\n'",
+                &dir,
+                Vec::new(),
+                Vec::new(),
+                &mut logger,
+            )
+            .await
+            .unwrap();
+        assert_eq!(globs, ["b/**", "exclude:b/x"]);
+        assert_eq!(exclude_pattern(&globs[1]), Some("b/x"));
+        assert_eq!(exclude_pattern(&globs[0]), None);
+        let err = c
+            .glob_command(
+                "sources",
+                "echo 'exclude: '",
+                &dir,
+                Vec::new(),
+                Vec::new(),
+                &mut logger,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, GlobCommandError::EmptyExclude), "{err}");
     }
 
     fn handoff_json(command: &str, dir: &std::path::Path, patterns: &[&str]) -> String {

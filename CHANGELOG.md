@@ -9,6 +9,10 @@
   Tasks whose fingerprint inputs change may rebuild once. Unlike Go Task,
   merges also work directly under `tasks:`, `includes:`, `vars:`, `env:` and
   `matrix:`, and can supply a variable's entire definition.
+- **One `sh:` command can list both includes and exclusions** in `sources` or
+  `sandbox.reads`. A printed `exclude:` follows the same rules as a listed
+  `exclude:`. Existing source commands that print this prefix change the
+  task's checksum.
 
 ## v4.15.0 - 2026-12-07
 

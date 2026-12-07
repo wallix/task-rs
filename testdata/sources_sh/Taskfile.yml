@@ -31,6 +31,12 @@ tasks:
       - exclude: b/**
     cmds:
       - echo excluding
+  # The same exclusion, printed by the command.
+  excluding-printed:
+    sources:
+      - sh: "sed 's|$|/**/*.txt|' pkgs.txt; echo 'exclude: b/**'"
+    cmds:
+      - echo excluding
 
   # References reaching their own task, each with a command.
   ping:
@@ -177,6 +183,14 @@ tasks:
     sandbox: true
     cmds:
       - '"{{.TASK_EXE}}" sandboxed'
+  # The printed exclusion removes a/x.txt from the read grants.
+  sandboxed-reads-excluded:
+    sources: [t.txt]
+    sandbox:
+      reads:
+        - sh: "cat globs.lst; echo exclude: a/x.txt"
+    cmds:
+      - cat a/x.txt
   sandboxed-reads:
     sources: [t.txt]
     sandbox:

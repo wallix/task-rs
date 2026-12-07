@@ -597,10 +597,11 @@ tasks:
 
 Print one file or glob pattern per line of UTF-8 output. Task trims each line,
 skips blanks and replaces the entry with the sorted, deduplicated patterns.
-Relative paths resolve from the task directory. Each pattern is an include.
-Use `exclude:` entries for exclusions. A line starting with `value:` is an
-error. The source checksum covers the patterns and matching files, so reordering
-the output preserves the checksum.
+Relative paths resolve from the task directory. A line starting with `value:`
+is an error. A line starting with `exclude:` follows the same rules as an
+`exclude:` entry. Other nonblank lines are includes. Print `./exclude:…` for
+a file whose name starts with `exclude:`. The source checksum covers the
+patterns and matching files, so reordering the output preserves the checksum.
 
 The expanded sources feed the up-to-date check, `{{.CHECKSUM}}`, the cache key,
 `--status`, `for: sources` and sandbox read permissions. Tasks that inherit
@@ -628,8 +629,8 @@ the entry's only key. `generates` does not accept `sh:`.
   task's source patterns in advance, list it with `task:` in the caller's
   `sources`. On a miss, the command runs under the enclosing sandbox rules,
   which may deny a read it needs.
-- If the command fails or prints no patterns, Task reports the task and entry
-  that failed.
+- If the command fails, prints no patterns, or omits the pattern after
+  `exclude:`, Task reports the task and entry that failed.
 
 An `exclude:` entry removes every listed path its pattern matches, however a
 wildcard include reached it. Unlike an include's, its wildcards and `**` also

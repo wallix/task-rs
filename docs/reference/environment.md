@@ -165,6 +165,8 @@ declared task environment match. Listing a task with `task:` in the caller's
 `sources` resolves that task's source patterns in advance. Task limits the
 variable to 64 KiB and warns the first time it omits entries. If a nested
 task needs a missing entry, its command runs under the enclosing sandbox rules.
+Exclusions keep their `exclude:` prefix. A nested `task` running 4.15 treats
+the entire prefixed string as an include pattern and loses the exclusion.
 
 ### `TASK_CACHE_OCI_USER`, `TASK_CACHE_OCI_PASSWORD`
 

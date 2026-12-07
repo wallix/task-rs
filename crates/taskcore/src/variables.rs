@@ -819,10 +819,20 @@ async fn compile_run(
                     command: declared.sh.clone(),
                     source,
                 })?;
-            globs.extend(printed.into_iter().enumerate().map(|(i, glob)| Glob {
-                glob,
-                continues_entry: i > 0,
-                ..Default::default()
+            globs.extend(printed.into_iter().enumerate().map(|(i, glob)| {
+                match crate::compiler::exclude_pattern(&glob) {
+                    Some(pattern) => Glob {
+                        glob: pattern.to_string(),
+                        negate: true,
+                        continues_entry: i > 0,
+                        ..Default::default()
+                    },
+                    None => Glob {
+                        glob,
+                        continues_entry: i > 0,
+                        ..Default::default()
+                    },
+                }
             }));
         }
     }

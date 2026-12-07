@@ -489,13 +489,14 @@ fn sh_entry_in_sources() {
 }
 
 /// Commands use the task directory, vars and env even across includes.
-/// Output lines are trimmed, and `exclude: b/**` filters their matches.
+/// Task trims output lines and applies `exclude: b/**` whether listed or printed.
 #[test]
 fn sh_entry_patterns_are_the_tasks_own() {
     let dir = stage("sources_sh");
     assert_eq!(sources_of(&dir, "sub"), ["a/x.txt"]);
     assert_eq!(sources_of(&dir, "inc:listed"), ["a/x.txt"]);
     assert_eq!(sources_of(&dir, "excluding"), ["a/x.txt"]);
+    assert_eq!(sources_of(&dir, "excluding-printed"), ["a/x.txt"]);
     assert_eq!(sources_of(&dir, "trimmed"), ["a/x.txt"]);
     let _ = std::fs::remove_dir_all(&dir);
 }

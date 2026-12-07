@@ -761,7 +761,7 @@
           "$ref": "#/definitions/vars"
         },
         "sh": {
-          "description": "In sources, use sh as the entry's only key. The command runs in the task directory at compile time, outside the sandbox. Each trimmed, nonblank output line supplies a file or glob pattern. Relative paths resolve from the task directory. Task reports an error if the command fails or prints no patterns. List files the command reads as sources if they should affect the fingerprint.",
+          "description": "In sources, use sh as the entry's only key. The command runs in the task directory at compile time, outside the task's sandbox. Print one file or glob pattern per line. Task trims each line and skips blanks. Prefix an exclusion with `exclude:`. Relative paths resolve from the task directory. Task reports an error if the command fails, prints no patterns, starts a line with `value:`, or omits the pattern after `exclude:`. List files the command reads as sources if they should affect the fingerprint.",
           "type": "string",
           "pattern": "\\S"
         }

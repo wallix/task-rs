@@ -1276,7 +1276,11 @@ fn sh_entries_open_what_they_print() {
             assert!(r.ok(), "{mode} {task}: {}", r.combined());
             let _ = std::fs::remove_dir_all(&dir);
         }
-        for task in ["sandboxed-unlisted", "sandboxed-list"] {
+        for task in [
+            "sandboxed-unlisted",
+            "sandboxed-list",
+            "sandboxed-reads-excluded",
+        ] {
             let dir = stage("sources_sh");
             let r = run_with_env(&dir, &[task], &[("TASK_SANDBOX", mode)]);
             assert!(

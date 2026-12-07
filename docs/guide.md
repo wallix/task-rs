@@ -879,8 +879,9 @@ sources are taken with `from:` or `task:` is not exempt from the taking task's
 own exclusions.
 
 Use `sh:` to derive source patterns from project metadata. The command prints
-one pattern per line. See [`sources`](reference/schema.md#sources) for when it
-runs and which inputs it can use.
+one pattern per line, prefixed with `exclude:` for an exclusion. See
+[`sources`](reference/schema.md#sources) for when it runs and which inputs
+it can use.
 
 ```yaml
 version: '3'
