@@ -613,12 +613,18 @@ the entry's only key. `generates` does not accept `sh:`.
   without them, so a `for: sources` loop there omits their files. Keep
   commands cheap and have them print the same list for the same tree.
 - Within a run, compilations and task references reuse a successful result for
-  the same rendered command, directory and environment. Each `--watch` round
-  starts with a fresh cache.
+  the same rendered command, directory and task environment (`env`, `dotenv`).
+  Each `--watch` round clears locally cached patterns and keeps those
+  inherited through `TASK_SH_PATTERNS`.
 - The command runs outside the task sandbox and can read any file accessible
   to the process. Reading a file here does not add it to `sources`. If the
   task's own commands also read it, list it separately, as with `setup.py`
   above.
+- A nested `task` reuses any matching entry in
+  [`TASK_SH_PATTERNS`](environment.md#task_sh_patterns). To resolve a nested
+  task's source patterns in advance, list it with `task:` in the caller's
+  `sources`. On a miss, the command runs under the enclosing sandbox rules,
+  which may deny a read it needs.
 - If the command fails or prints no patterns, Task reports the task and entry
   that failed.
 

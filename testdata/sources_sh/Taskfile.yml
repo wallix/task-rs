@@ -133,6 +133,50 @@ tasks:
     sandbox: true
     cmds:
       - cat b/y.txt
+  # The child reuses the caller's patterns. The sandbox would deny a second
+  # `cat globs.lst`.
+  sandboxed-nested:
+    sources:
+      - task: sandboxed
+    sandbox: true
+    cmds:
+      - '"{{.TASK_EXE}}" sandboxed'
+  # Two levels: the grandchild gets the patterns through its parent.
+  sandboxed-nested-twice:
+    sources:
+      - task: sandboxed-nested
+    sandbox: true
+    cmds:
+      - '"{{.TASK_EXE}}" sandboxed-nested'
+  # The key holds the directory of the task, not the caller's.
+  sandboxed-nested-from-dir:
+    dir: b
+    sources:
+      - task: sandboxed
+    sandbox: true
+    cmds:
+      - '"{{.TASK_EXE}}" -d .. sandboxed'
+  # The child inherits SH_KEY and also declares it in sandboxed-env.
+  sandboxed-nested-env:
+    env: {SH_KEY: k}
+    sources:
+      - task: sandboxed-env
+    sandbox: true
+    cmds:
+      - '"{{.TASK_EXE}}" sandboxed-env'
+  sandboxed-env:
+    env: {SH_KEY: k}
+    sources:
+      - sh: cat globs.lst
+    sandbox: true
+    cmds:
+      - cat a/x.txt b/y.txt
+  # This caller resolves no patterns for the child.
+  sandboxed-nested-unresolved:
+    sources: [t.txt]
+    sandbox: true
+    cmds:
+      - '"{{.TASK_EXE}}" sandboxed'
   sandboxed-reads:
     sources: [t.txt]
     sandbox:

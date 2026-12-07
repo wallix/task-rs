@@ -804,6 +804,9 @@ async fn compile_run(
                     field,
                     &g.sh,
                     &dir,
+                    // Keep declared values in the key even when the child
+                    // inherits them through its process environment.
+                    env::declared(&env_vars, true),
                     env_list
                         .get_or_insert_with(|| env::get_from_vars(&env_vars, ctx.env_precedence))
                         .clone(),

@@ -1994,22 +1994,35 @@ impl Executor {
     ) -> (Vec<(String, String)>, Option<Sandbox>) {
         let mut env = split_env(env::get(t, self.env_precedence));
         let sandbox = self.sandbox_for(ancestors);
+        if sandbox.is_none() {
+            return (env, sandbox);
+        }
+        if env.is_empty() {
+            // The shell takes an explicit environment for TASK_SH_PATTERNS
+            // and any TMPDIR override. Copy the UTF-8 pairs it would inherit.
+            env = std::env::vars_os()
+                .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
+                .collect();
+        }
         // UTF-8, checked when the policy was built.
         if let Some(tmp) = sandbox
             .as_ref()
             .and_then(Sandbox::tmpdir)
             .and_then(std::path::Path::to_str)
         {
-            if env.is_empty() {
-                // The shell inherits no environment once given one: pass the
-                // process's on, as far as it fits the `String` pairs.
-                env = std::env::vars_os()
-                    .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
-                    .collect();
-            }
             env.retain(|(k, _)| k != "TMPDIR");
             env.push(("TMPDIR".to_string(), tmp.to_string()));
         }
+        // Pass resolved patterns so a nested task can reuse them in this
+        // sandbox. Even an empty list identifies the caller's sandbox.
+        let (handoff, warning) = self.compiler.glob_handoff();
+        if let Some(warning) = warning {
+            self.logger()
+                .borrow_mut()
+                .warnf(&format!("task: {warning}\n"));
+        }
+        env.retain(|(k, _)| k != crate::compiler::GLOB_HANDOFF_ENV);
+        env.push((crate::compiler::GLOB_HANDOFF_ENV.to_string(), handoff));
         (env, sandbox)
     }
 

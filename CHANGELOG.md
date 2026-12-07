@@ -8,6 +8,11 @@
   and deps. Within a run, Task reuses successful results for the same command,
   directory and environment. A command that fails or prints no patterns is an
   error. Existing Taskfiles keep their fingerprints.
+- **A nested `task` reuses matching `sh:` patterns** from its sandboxed caller
+  through `TASK_SH_PATTERNS`. List the nested task with `task:` in the caller's
+  `sources` to resolve its source patterns in advance. If a matching entry is
+  missing, the command runs under the caller's sandbox rules, which may deny
+  reads it needs.
 
 ## v4.14.1 - 2026-12-07
 

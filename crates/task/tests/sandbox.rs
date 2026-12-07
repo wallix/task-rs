@@ -1293,3 +1293,46 @@ fn sh_entries_open_what_they_print() {
         }
     }
 }
+
+/// A nested task reuses its caller's patterns. A missing entry runs under
+/// the enclosing rules, and a failure identifies the missing patterns.
+#[test]
+fn sh_entries_reach_nested_processes() {
+    for mode in ENFORCING.into_iter().filter(|m| available(m)) {
+        for task in [
+            "sandboxed-nested",
+            "sandboxed-nested-twice",
+            "sandboxed-nested-from-dir",
+        ] {
+            let dir = stage("sources_sh");
+            let r = run_with_env(&dir, &[task], &[("TASK_SANDBOX", mode)]);
+            assert!(r.ok(), "{mode} {task}: {}", r.combined());
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        let dir = stage("sources_sh");
+        let r = run_with_env(
+            &dir,
+            &["sandboxed-nested-unresolved"],
+            &[("TASK_SANDBOX", mode)],
+        );
+        assert!(!r.ok(), "{mode}: expected a failure: {}", r.combined());
+        assert!(
+            r.combined().contains("did not pass its patterns"),
+            "{mode}: {}",
+            r.combined()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // The key includes declared values even when the child inherits them
+        // and gives its process environment precedence.
+        let dir = stage("sources_sh");
+        let r = run_with_env(
+            &dir,
+            &["sandboxed-nested-env"],
+            &[("TASK_SANDBOX", mode), ("TASK_X_ENV_PRECEDENCE", "0")],
+        );
+        assert!(r.ok(), "{mode}: {}", r.combined());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

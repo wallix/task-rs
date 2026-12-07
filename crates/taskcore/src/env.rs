@@ -40,7 +40,13 @@ pub fn get(task: &ast::Task, env_precedence: bool) -> Option<Vec<String>> {
 /// the process environment is left untouched.
 pub fn get_from_vars(env: &ast::Vars, env_precedence: bool) -> Vec<String> {
     let mut environ: Vec<String> = std::env::vars().map(|(k, v)| format!("{k}={v}")).collect();
+    environ.extend(declared(env, env_precedence));
+    environ
+}
 
+/// The `KEY=VALUE` entries [`get_from_vars`] adds to the process environment.
+pub fn declared(env: &ast::Vars, env_precedence: bool) -> Vec<String> {
+    let mut declared = Vec::new();
     for (k, v) in env.to_cache_map() {
         let Some(rendered) = allowed_value(&v) else {
             continue;
@@ -51,10 +57,9 @@ pub fn get_from_vars(env: &ast::Vars, env_precedence: bool) -> Vec<String> {
         if !env_precedence && std::env::var_os(&k).is_some() {
             continue;
         }
-        environ.push(format!("{k}={rendered}"));
+        declared.push(format!("{k}={rendered}"));
     }
-
-    environ
+    declared
 }
 
 /// Renders a value for inclusion in the environment when its type is allowed

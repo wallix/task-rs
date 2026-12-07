@@ -151,6 +151,21 @@ rules only, and warns that its own are not enforced. That includes the `if` of
 its commands, even when they run under Landlock: a denial by the enclosing
 rules then fails the enclosing task.
 
+A nested `task` can reuse `sh:` patterns from
+[`TASK_SH_PATTERNS`](#task_sh_patterns).
+
+### `TASK_SH_PATTERNS`
+
+Task sets this variable automatically for sandboxed commands. It carries the
+[`sh:` patterns](schema.md#sources) the caller has inherited or resolved so
+far for `sources` and `sandbox.reads`.
+
+A nested `task` reuses an entry when its rendered command, directory and
+declared task environment match. Listing a task with `task:` in the caller's
+`sources` resolves that task's source patterns in advance. Task limits the
+variable to 64 KiB and warns the first time it omits entries. If a nested
+task needs a missing entry, its command runs under the enclosing sandbox rules.
+
 ### `TASK_CACHE_OCI_USER`, `TASK_CACHE_OCI_PASSWORD`
 
 HTTP Basic credentials for a `cache.url: oci://...` registry, used when the URL

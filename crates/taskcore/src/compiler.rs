@@ -10,6 +10,7 @@
 //! Ports Go `compiler.go`.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::ast::{Task, Var, Vars};
@@ -85,14 +86,38 @@ pub struct Compiler {
     dynamic_cache: Arc<Mutex<HashMap<String, String>>>,
     /// The patterns each `sh:` entry command printed ([`Self::glob_command`]).
     glob_cache: Arc<Mutex<HashMap<GlobCommand, GlobCell>>>,
+    /// Patterns from [`GLOB_HANDOFF_ENV`] survive [`Self::reset_cache`] because
+    /// rerunning their commands here would subject them to the caller's sandbox.
+    inherited_globs: Arc<HashMap<GlobCommand, Vec<String>>>,
+    /// Parse error from [`GLOB_HANDOFF_ENV`], reported if a command fails.
+    inherited_error: Option<String>,
+    /// Suppresses repeat warnings about omitted entries.
+    handoff_overflowed: Arc<AtomicBool>,
 }
 
-/// Cache key for a `sh:` pattern command.
-#[derive(Clone, PartialEq, Eq, Hash)]
+/// Carries resolved `sh:` patterns for `sources` and `sandbox.reads` to nested
+/// `task` processes so they can reuse them under the caller's sandbox rules.
+pub const GLOB_HANDOFF_ENV: &str = "TASK_SH_PATTERNS";
+
+/// Byte budget for the environment variable. A child resolves omitted entries
+/// on demand.
+const GLOB_HANDOFF_MAX: usize = 64 * 1024;
+
+/// Cache key for a `sh:` pattern command. The key uses declared `env` and
+/// `dotenv` values because the ambient environment can differ in a child.
+#[derive(Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 struct GlobCommand {
     command: String,
     dir: std::path::PathBuf,
     env: Vec<String>,
+}
+
+/// One entry of [`GLOB_HANDOFF_ENV`].
+#[derive(serde::Serialize, serde::Deserialize)]
+struct GlobHandoff {
+    #[serde(flatten)]
+    key: GlobCommand,
+    patterns: Vec<String>,
 }
 
 /// Concurrent compilations share the first successful result.
@@ -103,8 +128,13 @@ type GlobCell = Arc<tokio::sync::OnceCell<Vec<String>>>;
 pub enum GlobCommandError {
     /// The command rendered empty.
     NoCommand,
-    /// The command failed.
-    Failed(Box<execext::Error>),
+    /// Command failure after a cache miss. `sandboxed` records the presence
+    /// of the caller's handoff and `handoff_error` records any parse error.
+    Failed {
+        source: Box<execext::Error>,
+        sandboxed: bool,
+        handoff_error: Option<String>,
+    },
     /// Its output is not UTF-8.
     NotUtf8,
     /// It printed no pattern.
@@ -118,7 +148,26 @@ impl std::fmt::Display for GlobCommandError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::NoCommand => write!(f, "the command rendered empty"),
-            Self::Failed(source) => write!(f, "command failed: {source}"),
+            Self::Failed {
+                source,
+                sandboxed,
+                handoff_error,
+            } => {
+                write!(f, "command failed: {source}")?;
+                match handoff_error {
+                    Some(e) => write!(
+                        f,
+                        " (ran in the caller's sandbox. Invalid {GLOB_HANDOFF_ENV}: {e})"
+                    ),
+                    None if *sandboxed => write!(
+                        f,
+                        " (ran in the caller's sandbox because the caller did not pass its \
+                         patterns. Check whether the patterns fit in {GLOB_HANDOFF_ENV} and \
+                         list this task with `task:` in the caller's sources)"
+                    ),
+                    None => Ok(()),
+                }
+            }
             Self::NotUtf8 => write!(f, "the command's output is not UTF-8"),
             Self::Empty => write!(f, "the command printed no pattern"),
             Self::ValueLine(line) => write!(f, "the command printed {line:?}, not a pattern"),
@@ -145,11 +194,83 @@ impl Compiler {
             env_precedence,
             dynamic_cache: Arc::new(Mutex::new(HashMap::new())),
             glob_cache: Arc::new(Mutex::new(HashMap::new())),
+            inherited_globs: Arc::default(),
+            inherited_error: None,
+            handoff_overflowed: Arc::default(),
         }
+        .inheriting(std::env::var(GLOB_HANDOFF_ENV).ok().as_deref())
     }
 
-    /// Clears the dynamic-variable cache, and the patterns of `sh:` entries.
-    /// Ports Go `ResetCache`.
+    /// Loads the caller's [`GLOB_HANDOFF_ENV`] entries, if present.
+    fn inheriting(mut self, json: Option<&str>) -> Self {
+        if let Some(json) = json {
+            match serde_json::from_str::<Vec<GlobHandoff>>(json) {
+                Ok(entries) => {
+                    self.inherited_globs =
+                        Arc::new(entries.into_iter().map(|e| (e.key, e.patterns)).collect());
+                }
+                Err(e) => self.inherited_error = Some(e.to_string()),
+            }
+        }
+        self
+    }
+
+    /// Encodes inherited and locally resolved entries as a JSON list for
+    /// [`GLOB_HANDOFF_ENV`], up to [`GLOB_HANDOFF_MAX`] bytes. Returns a
+    /// warning the first time it skips an entry.
+    pub fn glob_handoff(&self) -> (String, Option<String>) {
+        let mut entries: Vec<GlobHandoff> = self
+            .inherited_globs
+            .iter()
+            .map(|(key, patterns)| GlobHandoff {
+                key: key.clone(),
+                patterns: patterns.clone(),
+            })
+            .collect();
+        if let Ok(cache) = self.glob_cache.lock() {
+            // Failed commands leave no value. Inherited keys bypass this cache.
+            entries.extend(cache.iter().filter_map(|(key, cell)| {
+                Some(GlobHandoff {
+                    key: key.clone(),
+                    patterns: cell.get()?.clone(),
+                })
+            }));
+        }
+        entries.sort_by(|a, b| {
+            (&a.key.command, &a.key.dir, &a.key.env).cmp(&(&b.key.command, &b.key.dir, &b.key.env))
+        });
+        let mut json = String::from("[");
+        let mut passed = 0_usize;
+        for entry in &entries {
+            let Ok(item) = serde_json::to_string(entry) else {
+                continue;
+            };
+            // Reserve room for a comma and the closing bracket.
+            if json.len().saturating_add(item.len()).saturating_add(2) > GLOB_HANDOFF_MAX {
+                continue;
+            }
+            passed = passed.saturating_add(1);
+            if json.len() > 1 {
+                json.push(',');
+            }
+            json.push_str(&item);
+        }
+        json.push(']');
+        let left_out = entries.len().saturating_sub(passed);
+        let warning = (left_out > 0 && !self.handoff_overflowed.swap(true, Ordering::Relaxed))
+            .then(|| {
+                format!(
+                    "{GLOB_HANDOFF_ENV} leaves out {left_out} of {} sh: entries (limit \
+                     {GLOB_HANDOFF_MAX} bytes). A nested task runs a missing entry's command \
+                     in its sandbox",
+                    entries.len()
+                )
+            });
+        (json, warning)
+    }
+
+    /// Clears dynamic variables and locally cached `sh:` patterns. Inherited
+    /// patterns survive the reset. Ports Go `ResetCache`.
     pub fn reset_cache(&self) {
         if let Ok(mut cache) = self.dynamic_cache.lock() {
             cache.clear();
@@ -453,24 +574,31 @@ impl Compiler {
     /// `dir` with `env_list`. Each trimmed, nonblank stdout line is a pattern.
     /// Sorting and deduplicating keeps the fingerprint independent of output order.
     /// Compilations and task references reuse successful results for the same
-    /// command, directory and environment until [`Self::reset_cache`]. Callers
-    /// retry failures.
+    /// command, directory and task environment (`task_env`) until
+    /// [`Self::reset_cache`]. Callers retry failures. A nested `task` checks
+    /// [`GLOB_HANDOFF_ENV`] first. On a miss, the caller's sandbox still
+    /// applies when the command runs.
     pub async fn glob_command(
         &self,
         field: &str,
         command: &str,
         dir: &std::path::Path,
+        task_env: Vec<String>,
         env_list: Vec<String>,
         logger: &mut Logger,
     ) -> Result<Vec<String>, GlobCommandError> {
         if command.trim().is_empty() {
             return Err(GlobCommandError::NoCommand);
         }
+        // A child may reach the same directory through a symlink.
         let key = GlobCommand {
             command: command.to_string(),
-            dir: dir.to_path_buf(),
-            env: env_list,
+            dir: std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf()),
+            env: task_env,
         };
+        if let Some(patterns) = self.inherited_globs.get(&key) {
+            return Ok(patterns.clone());
+        }
         // A poisoned cache still lets the caller run the command.
         let cell = match self.glob_cache.lock() {
             Ok(mut cache) => Arc::clone(cache.entry(key.clone()).or_default()),
@@ -481,8 +609,8 @@ impl Compiler {
                 let stdout = SharedBuf::default();
                 let opts = RunCommandOptions {
                     command: key.command.clone(),
-                    dir: Some(key.dir.clone()),
-                    env: split_env(key.env.clone()),
+                    dir: Some(dir.to_path_buf()),
+                    env: split_env(env_list),
                     posix_opts: Vec::new(),
                     bash_opts: Vec::new(),
                     stdout: execext::Stdio::Capture(Box::new(stdout.clone())),
@@ -491,7 +619,11 @@ impl Compiler {
                 };
                 execext::run_command(opts)
                     .await
-                    .map_err(|e| GlobCommandError::Failed(Box::new(e)))?;
+                    .map_err(|e| GlobCommandError::Failed {
+                        source: Box::new(e),
+                        sandboxed: std::env::var_os(GLOB_HANDOFF_ENV).is_some(),
+                        handoff_error: self.inherited_error.clone(),
+                    })?;
                 let output = String::from_utf8(stdout.into_bytes())
                     .map_err(|_| GlobCommandError::NotUtf8)?;
                 let mut globs: Vec<String> = output
@@ -825,16 +957,174 @@ mod tests {
         let dir = std::env::temp_dir();
         let cached = |c: &Compiler| c.glob_cache.lock().unwrap().len();
         let err = c
-            .glob_command("sources", "exit 3", &dir, Vec::new(), &mut logger)
+            .glob_command(
+                "sources",
+                "exit 3",
+                &dir,
+                Vec::new(),
+                Vec::new(),
+                &mut logger,
+            )
             .await
             .unwrap_err();
-        assert!(matches!(err, GlobCommandError::Failed(_)), "{err}");
+        assert!(matches!(err, GlobCommandError::Failed { .. }), "{err}");
         assert_eq!(cached(&c), 0);
         let globs = c
-            .glob_command("sources", "echo a", &dir, Vec::new(), &mut logger)
+            .glob_command(
+                "sources",
+                "echo a",
+                &dir,
+                Vec::new(),
+                Vec::new(),
+                &mut logger,
+            )
             .await
             .unwrap();
         assert_eq!(globs, ["a"]);
         assert_eq!(cached(&c), 1);
+    }
+
+    fn handoff_json(command: &str, dir: &std::path::Path, patterns: &[&str]) -> String {
+        serde_json::to_string(&[GlobHandoff {
+            key: GlobCommand {
+                command: command.to_string(),
+                dir: dir.to_path_buf(),
+                env: Vec::new(),
+            },
+            patterns: patterns.iter().map(|p| p.to_string()).collect(),
+        }])
+        .unwrap()
+    }
+
+    fn handoff_commands(json: &str) -> Vec<String> {
+        serde_json::from_str::<Vec<GlobHandoff>>(json)
+            .unwrap()
+            .into_iter()
+            .map(|e| e.key.command)
+            .collect()
+    }
+
+    /// Inherited patterns survive a reset without rerunning the command.
+    #[tokio::test]
+    async fn glob_command_takes_inherited_patterns() {
+        let dir = std::fs::canonicalize(std::env::temp_dir()).unwrap();
+        let c = compiler(Vars::new(), Vars::new()).inheriting(Some(&handoff_json(
+            "exit 3",
+            &dir,
+            &["x/**"],
+        )));
+        let mut logger = silent_logger();
+        let globs = c
+            .glob_command(
+                "sources",
+                "exit 3",
+                &dir,
+                Vec::new(),
+                Vec::new(),
+                &mut logger,
+            )
+            .await
+            .unwrap();
+        assert_eq!(globs, ["x/**"]);
+        c.reset_cache();
+        assert_eq!(c.inherited_globs.len(), 1);
+    }
+
+    /// Successful local and inherited entries share one sorted list.
+    #[tokio::test]
+    async fn glob_handoff_lists_resolved_entries() {
+        let dir = std::fs::canonicalize(std::env::temp_dir()).unwrap();
+        let c = compiler(Vars::new(), Vars::new()).inheriting(Some(&handoff_json(
+            "echo c",
+            &dir,
+            &["c"],
+        )));
+        let mut logger = silent_logger();
+        for command in ["echo b", "echo a"] {
+            c.glob_command(
+                "sources",
+                command,
+                &dir,
+                Vec::new(),
+                Vec::new(),
+                &mut logger,
+            )
+            .await
+            .unwrap();
+        }
+        c.glob_command(
+            "sources",
+            "exit 3",
+            &dir,
+            Vec::new(),
+            Vec::new(),
+            &mut logger,
+        )
+        .await
+        .unwrap_err();
+        let (json, warning) = c.glob_handoff();
+        assert_eq!(handoff_commands(&json), ["echo a", "echo b", "echo c"]);
+        assert!(warning.is_none());
+    }
+
+    /// An oversized entry leaves room for later entries and warns only once.
+    #[test]
+    fn glob_handoff_leaves_out_what_does_not_fit() {
+        let dir = std::path::Path::new("/");
+        let big = "x".repeat(GLOB_HANDOFF_MAX);
+        let mut entries: Vec<serde_json::Value> =
+            serde_json::from_str(&handoff_json("a", dir, &[&big])).unwrap();
+        entries.extend(
+            serde_json::from_str::<Vec<serde_json::Value>>(&handoff_json("b", dir, &["b"]))
+                .unwrap(),
+        );
+        let c = compiler(Vars::new(), Vars::new())
+            .inheriting(Some(&serde_json::to_string(&entries).unwrap()));
+        let (json, warning) = c.glob_handoff();
+        assert_eq!(handoff_commands(&json), ["b"]);
+        assert!(warning.unwrap().contains("leaves out 1 of 2"));
+        assert!(c.glob_handoff().1.is_none());
+    }
+
+    /// A command failure reports the earlier handoff parse error.
+    #[tokio::test]
+    async fn glob_command_reports_an_unparsable_handoff() {
+        let c = compiler(Vars::new(), Vars::new()).inheriting(Some("{"));
+        assert!(c.inherited_globs.is_empty());
+        let mut logger = silent_logger();
+        let err = c
+            .glob_command(
+                "sources",
+                "exit 3",
+                &std::env::temp_dir(),
+                Vec::new(),
+                Vec::new(),
+                &mut logger,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("Invalid TASK_SH_PATTERNS"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn glob_command_failure_hints_at_the_caller() {
+        let err = GlobCommandError::Failed {
+            source: Box::new(execext::Error::NonZeroExit(1)),
+            sandboxed: true,
+            handoff_error: None,
+        };
+        assert!(
+            err.to_string()
+                .contains("list this task with `task:` in the caller's sources")
+        );
+        let err = GlobCommandError::Failed {
+            source: Box::new(execext::Error::NonZeroExit(1)),
+            sandboxed: false,
+            handoff_error: None,
+        };
+        assert!(!err.to_string().contains('('), "{err}");
     }
 }
