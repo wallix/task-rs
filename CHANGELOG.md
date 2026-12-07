@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## v4.14.1 - 2026-12-07
+
 - **HTTPS prefers hybrid post-quantum key exchange.** On CPUs that support
   it, `task` offers X25519MLKEM768 first, then X25519, for cache registries,
   `cache.lock` servers and `--update`. A server that selects X25519 can use
