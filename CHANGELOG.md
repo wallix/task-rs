@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- **HTTPS prefers hybrid post-quantum key exchange.** On CPUs that support
+  it, `task` offers X25519MLKEM768 first, then X25519, for cache registries,
+  `cache.lock` servers and `--update`. A server that selects X25519 can use
+  the share in the first client message without an extra round trip.
 - **Cache compression and decompression use safe Rust.** `task` no longer
   links libzstd. Registries without transparent-zstd receive a chunk once
   more if its compressed bytes change. Registries that use uncompressed

@@ -1016,6 +1016,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "graviola"
+version = "0.4.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a6544c0fd153728df3d9b4e9ff0137db211bd2922dc42fa818b86b19960ef12f"
+dependencies = [
+ "cfg-if",
+ "getrandom 0.4.3",
+]
+
+[[package]]
 name = "hashbrown"
 version = "0.16.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1824,11 +1834,13 @@ dependencies = [
  "bytes",
  "cap-primitives",
  "fastcdc",
+ "graviola",
  "hyper",
  "libc",
  "oci-client",
  "reqwest",
  "rustls",
+ "rustls-graviola",
  "serde",
  "serde_json",
  "sha2",
@@ -2270,6 +2282,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "rustls-graviola"
+version = "0.4.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "79daba81c4eb8e5ff0cd7288a6b04ea571a5a8ecbc04e2f5d3361955b0293893"
+dependencies = [
+ "graviola",
+ "rustls",
+]
+
+[[package]]
 name = "rustls-native-certs"
 version = "0.8.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2634,8 +2656,8 @@ dependencies = [
  "anyhow",
  "clap",
  "flate2",
+ "ocicas",
  "reqwest",
- "rustls",
  "serde",
  "serde_json",
  "sha2",

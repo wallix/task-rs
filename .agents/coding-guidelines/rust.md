@@ -113,13 +113,14 @@ rationale. Concrete guidance:
   hashing/compression/registry stack (`sha2`, `twox-hash`, `zstd-codec`,
   `fastcdc`, `zip`, `oci-client`, `reqwest`, `rustls`). Check
   `[workspace.dependencies]` before concluding a crate is new.
-- One crypto provider only: `reqwest` is pinned `rustls-no-provider` and the
-  `task` binary installs the ring provider at startup. Do not pull in a dep that
-  links a second one.
+- Keep `reqwest` on `rustls-no-provider`. At startup, `task` installs the
+  provider from `ocicas::crypto`, which adds graviola's hybrid post-quantum
+  key exchange to ring on supported CPUs. Do not add dependencies that link a
+  second provider.
 - New dependencies enlarge the `cargo-audit` surface and must stay statically
   linkable under musl with no system C libraries. Add an advisory ignore only
   with documented rationale and residual risk in `.cargo/audit.toml`.
 - Keep the pins shared with virtkit (`oci-client`, `reqwest`, `rustls`,
- `zstd-codec`, `sha2`, `fastcdc`) in step with that repo — `ocicas`
+  `graviola`, `zstd-codec`, `sha2`, `fastcdc`) in step with that repo — `ocicas`
   is meant to merge back. `granit-parser` is required as `"2"`; `Cargo.lock`
   holds it at the version virtkit's `serde-saphyr` resolves to.

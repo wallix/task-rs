@@ -444,9 +444,9 @@ fn registry_serve(stream: TcpStream, state: &RegistryState) {
     registry_respond(stream, 404, &[length(0)], b"");
 }
 
-/// Install the ring provider before building a `reqwest` client, as the `task`
-/// binary does at startup for `rustls-no-provider`.
+/// Install the process provider before building a `reqwest` client, as the
+/// `task` binary does at startup for `rustls-no-provider`.
 pub(crate) fn install_crypto() {
     // Fails only when a provider is already installed, which is the goal.
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = crate::crypto::install_default();
 }

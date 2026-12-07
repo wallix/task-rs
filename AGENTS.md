@@ -175,9 +175,10 @@ RELEASE_TAG=v<X.Y.Z> tests/release-e2e.sh   # the release gate, against dist/
 ```
 
 `build.sh` output is a stripped static ELF that links no system C libraries
-(musl-static, rustls + ring). Rebuilding from the same commit must reproduce the
-same bytes — keep the pinning (toolchain, base image digest, flake lock,
-`SOURCE_DATE_EPOCH`, path remapping) intact when touching build inputs.
+(musl-static, rustls on ring and graviola). Rebuilding from the same commit
+must reproduce the same bytes — keep the pinning (toolchain, base image digest,
+flake lock, `SOURCE_DATE_EPOCH`, path remapping) intact when touching build
+inputs.
 
 `build.sh` compiles Linux releases natively for the host architecture.
 `package.sh` packs every platform on Linux so archive bytes use one toolchain.

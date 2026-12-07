@@ -14,7 +14,8 @@ path = "src/main.rs"
 [dependencies]
 taskcore = { path = "../taskcore" }
 clap = { workspace = true }
-rustls = { workspace = true }
+# The rustls provider `main` installs for reqwest and the OCI/vk cache.
+ocicas = { path = "../ocicas" }
 serde = { workspace = true }
 serde_json = { workspace = true }
 tokio = { workspace = true, features = ["rt", "macros"] }

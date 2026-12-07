@@ -28,15 +28,19 @@ tokio = { workspace = true, features = ["rt-multi-thread", "macros", "sync", "io
 # untrusted file set to its directory; std has no such API.
 cap-primitives.workspace = true
 
+# The process's rustls provider: ring, plus graviola's hybrid post-quantum key
+# exchange on CPUs that run it.
+rustls.workspace = true
+
+[target.'cfg(any(target_arch = "x86_64", target_arch = "aarch64"))'.dependencies]
+graviola.workspace = true
+rustls-graviola.workspace = true
+
 [target.'cfg(unix)'.dependencies]
 # `O_NOFOLLOW`/`O_DIRECTORY` for those opens.
 libc.workspace = true
 
 [dev-dependencies]
-# The lock tests build a reqwest client, and reqwest is pinned
-# `rustls-no-provider` (the `task` binary installs the ring provider at
-# startup) — so a test has to install it too before building one.
-rustls.workspace = true
 # The reference zstd codec, for test fixtures.
 zstd.workspace = true
 

@@ -1850,7 +1850,7 @@ mod tests {
     fn test_client() -> reqwest::Client {
         // reqwest (rustls-no-provider) needs a crypto provider before a client
         // builds; `main` installs it for real runs.
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = ocicas::crypto::install_default();
         http_client("http://127.0.0.1").unwrap()
     }
 
@@ -1966,7 +1966,7 @@ mod tests {
     /// one, so this pins the setting a real run gets.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn the_client_refuses_a_plaintext_api() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = ocicas::crypto::install_default();
         let real = http_client("https://api.github.com").unwrap();
         let err = real
             .get(format!("{}/user-agent", release_api(Fault::None)))

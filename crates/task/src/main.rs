@@ -26,10 +26,9 @@ mod update;
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
-    // Install the ring crypto provider before anything touches TLS (reqwest,
-    // the OCI/vk cache). Erroring here only means a provider is already
-    // installed, which is harmless.
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    // Install the provider before reqwest or the OCI/vk cache uses TLS.
+    // An error means a process default is already available.
+    let _ = ocicas::crypto::install_default();
 
     match run::run() {
         Ok(code) => code,

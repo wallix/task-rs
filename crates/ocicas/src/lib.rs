@@ -25,6 +25,7 @@
 mod auth;
 mod cas;
 mod chunker;
+pub mod crypto;
 mod error;
 mod index;
 mod lock;

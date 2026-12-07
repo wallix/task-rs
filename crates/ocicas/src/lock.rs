@@ -75,8 +75,9 @@ impl Locker {
     /// # Panics
     ///
     /// `reqwest` is built `rustls-no-provider`, so a process-wide rustls crypto
-    /// provider must already be installed (the `task` binary installs ring at
-    /// startup); building a client without one panics inside `reqwest`.
+    /// provider must already be installed (the `task` binary installs
+    /// [`crate::crypto`]'s at startup); building a client without one panics
+    /// inside `reqwest`.
     pub fn new(base: impl Into<String>, prefix: impl Into<String>) -> Result<Self> {
         Ok(Locker {
             base: base.into(),
