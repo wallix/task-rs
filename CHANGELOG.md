@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## v4.16.0 - 2026-12-07
+
 - **Tasks can share settings with YAML merge keys.** `<<: *base` supplies
   missing entries from `&base` in a task, an include or a variable's `map:`
   value, as in Go Task. Earlier releases treated `<<` as a literal key and
