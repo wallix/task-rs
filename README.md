@@ -316,6 +316,7 @@ v3 are intentional.
 - Representative fingerprint files for large `sources` or `generates` globs.
 - `from: deps`, `from: cmds` and `task:` inheritance for sources and generated
   files.
+- Command-generated file patterns in `sources` and `sandbox.reads` with `sh:`.
 - A leading `::` in a task reference names a root task from any include depth,
   where Go Task goes up two include levels; a leading `:` names one of the
   including Taskfile, as in Go Task.

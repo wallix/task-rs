@@ -446,6 +446,287 @@ fn task_reference_name_from_sh_var() {
     }
 }
 
+// ---------------------------------------------------------------------------
+// sh: entries of sources
+// ---------------------------------------------------------------------------
+
+/// A `sh:` entry stands for the patterns its command prints: the files they
+/// match are fingerprinted, and so is the list itself.
+#[test]
+fn sh_entry_in_sources() {
+    let dir = stage("sources_sh");
+    assert_eq!(
+        rules_of(&dir, &["--status", "build"]),
+        ["a/**/*.txt", "b/**/*.txt", "pkgs.txt"]
+    );
+    assert_eq!(
+        sources_of(&dir, "build"),
+        ["a/x.txt", "b/y.txt", "pkgs.txt"]
+    );
+    let built = |dir: &Path| {
+        let out = run(dir, &["build"]);
+        assert!(out.ok(), "{}", out.combined());
+        out.stdout.contains("built")
+    };
+    assert!(built(&dir));
+    assert!(!built(&dir));
+    // A file a printed pattern matches.
+    write(&dir, "b/y.txt", "changed\n");
+    assert!(built(&dir));
+    // A file no pattern matches.
+    write(&dir, "c/z.txt", "changed\n");
+    assert!(!built(&dir));
+    // The command's input, a source like any other: the list follows it.
+    write(&dir, "pkgs.txt", "a\nc\n");
+    assert!(built(&dir));
+    assert_eq!(
+        sources_of(&dir, "build"),
+        ["a/x.txt", "c/z.txt", "pkgs.txt"]
+    );
+    write(&dir, "b/y.txt", "again\n");
+    assert!(!built(&dir));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Commands use the task directory, vars and env even across includes.
+/// Output lines are trimmed, and `exclude: b/**` filters their matches.
+#[test]
+fn sh_entry_patterns_are_the_tasks_own() {
+    let dir = stage("sources_sh");
+    assert_eq!(sources_of(&dir, "sub"), ["a/x.txt"]);
+    assert_eq!(sources_of(&dir, "inc:listed"), ["a/x.txt"]);
+    assert_eq!(sources_of(&dir, "excluding"), ["a/x.txt"]);
+    assert_eq!(sources_of(&dir, "trimmed"), ["a/x.txt"]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The printed patterns are a set: output in another order, with no file
+/// changed, leaves the task up to date.
+#[test]
+fn sh_entry_output_order_keeps_the_task_up_to_date() {
+    let dir = stage("sources_sh");
+    let out = run(&dir, &["reordered"]);
+    assert!(out.stdout.contains("reordered"), "{}", out.combined());
+    write(&dir, "globs.lst", "b/**/*.txt\na/**/*.txt\na/**/*.txt\n");
+    let out = run(&dir, &["reordered"]);
+    assert!(
+        out.ok() && !out.stdout.contains("reordered") && out.combined().contains("up to date"),
+        "{}",
+        out.combined()
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A literal list and the same patterns printed by a command share
+/// fingerprint state: the same `CHECKSUM` and the same checksum file.
+#[test]
+fn sh_entry_shares_state_with_the_literal_list() {
+    let state = |sources: &str| {
+        let dir = scratch(&format!(
+            "version: '3'\ntasks:\n  build:\n    sources: {sources}\n    \
+             cmds: ['echo W={{{{.CHECKSUM}}}}']\n"
+        ));
+        std::fs::create_dir_all(dir.join("a")).unwrap();
+        std::fs::create_dir_all(dir.join("b")).unwrap();
+        write(&dir, "a/x.txt", "x");
+        write(&dir, "b/y.txt", "y");
+        let out = run(&dir, &["build"]);
+        assert!(out.ok(), "{}", out.combined());
+        let checksum = out
+            .stdout
+            .lines()
+            .find_map(|l| l.strip_prefix("W="))
+            .unwrap_or_default()
+            .to_string();
+        let files: Vec<_> = std::fs::read_dir(dir.join(".task/checksum"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        let _ = std::fs::remove_dir_all(&dir);
+        (checksum, files)
+    };
+    let literal = state("['a/*', 'b/*']");
+    assert!(!literal.0.is_empty(), "{literal:?}");
+    assert_eq!(literal.1.len(), 1, "{literal:?}");
+    assert_eq!(state(r#"[{sh: "printf 'b/*\\na/*\\n'"}]"#), literal);
+}
+
+/// The `sandbox.reads` command of a task reached only through a reference
+/// does not run, so its failure does not fail the referencing task.
+#[test]
+fn sh_entry_in_reads_of_a_reached_task_does_not_run() {
+    let dir = stage("sources_sh");
+    let out = run(&dir, &["uses-reads-unrun"]);
+    assert!(
+        out.ok() && out.stdout.contains("uses-reads-unrun"),
+        "{}",
+        out.combined()
+    );
+    assert!(!dir.join("reads-ran").exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// In a reached task, a `task:` entry after a `sh:` entry printing several
+/// patterns is matched with its own declaration: a valid name resolves, an
+/// empty one is reported.
+#[test]
+fn sh_entry_before_a_reference_in_a_reached_task() {
+    let dir = stage("sources_sh");
+    assert_eq!(
+        sources_of(&dir, "uses-after-sh"),
+        ["a/x.txt", "b/y.txt", "t.txt"]
+    );
+    let out = run(&dir, &["uses-empty-after-sh"]);
+    assert_eq!(out.code, 1, "{}", out.combined());
+    assert!(
+        out.stderr
+            .contains("`task: {{.NAME}}` rendered to an empty task name"),
+        "{}",
+        out.stderr
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `for: sources` iterates the files the printed patterns match.
+#[test]
+fn sh_entry_patterns_in_for_sources() {
+    let dir = stage("sources_sh");
+    let out = run(&dir, &["looped"]);
+    assert!(out.ok(), "{}", out.combined());
+    let items: Vec<&str> = out
+        .stdout
+        .lines()
+        .filter(|l| l.starts_with("item="))
+        .collect();
+    assert_eq!(items, ["item=a/x.txt", "item=b/y.txt"]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Task references inherit printed patterns, including across a reference cycle.
+#[test]
+fn sh_entry_through_task_references() {
+    let dir = stage("sources_sh");
+    assert_eq!(
+        sources_of(&dir, "test"),
+        ["a/x.txt", "b/y.txt", "pkgs.txt", "t.txt"]
+    );
+    for task in ["ping", "pong"] {
+        assert_eq!(sources_of(&dir, task), ["a/x.txt", "b/y.txt"], "{task}");
+    }
+    let out = run(&dir, &["test"]);
+    assert!(out.stdout.contains("tested"), "{}", out.combined());
+    write(&dir, "pkgs.txt", "a\nc\n");
+    assert_eq!(
+        sources_of(&dir, "test"),
+        ["a/x.txt", "c/z.txt", "pkgs.txt", "t.txt"]
+    );
+    let out = run(&dir, &["test"]);
+    assert!(out.stdout.contains("tested"), "{}", out.combined());
+    let out = run(&dir, &["test"]);
+    assert!(
+        out.ok() && !out.stdout.contains("tested"),
+        "{}",
+        out.combined()
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The task and both callers share one successful pattern command per run.
+#[test]
+fn sh_entry_command_runs_once_per_run() {
+    let dir = stage("sources_sh");
+    let out = run(&dir, &["count"]);
+    assert!(out.ok(), "{}", out.combined());
+    for word in ["counted", "twice", "thrice"] {
+        assert!(out.stdout.contains(word), "{}", out.combined());
+    }
+    assert_eq!(std::fs::read_to_string(dir.join("runs")).unwrap(), "run\n");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A command that fails or prints nothing fails the task, naming the entry,
+/// also from a task referencing it; `--summary` and `--status` report it too.
+#[test]
+fn sh_entry_errors() {
+    let dir = stage("sources_sh");
+    let fails = "task: fails: sources: `sh: echo a/x.txt; exit 3`: command failed: ";
+    for (args, message) in [
+        (&["fails"][..], fails.to_string()),
+        (&["--summary", "fails"][..], fails.to_string()),
+        (&["--status", "fails"][..], fails.to_string()),
+        (
+            &["silent"][..],
+            "task: silent: sources: `sh: true`: the command printed no pattern".to_string(),
+        ),
+        (
+            &["uses-fails"][..],
+            format!("task: uses-fails: sources: {{task: fails}}: {fails}"),
+        ),
+    ] {
+        let out = run(&dir, args);
+        assert_eq!(out.code, 1, "{args:?}: {}", out.combined());
+        assert!(out.stderr.contains(&message), "{args:?}: {}", out.stderr);
+        assert!(!out.stdout.contains("fails\n"), "{args:?}: {}", out.stdout);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `--summary` shows the checksum the run computes, which covers the
+/// printed patterns.
+#[test]
+fn sh_entry_checksum_in_summary() {
+    let dir = scratch(concat!(
+        "version: '3'\ntasks:\n  build:\n    sources: [{sh: 'echo x.txt'}]\n",
+        "    cmds: ['echo W={{.CHECKSUM}}']\n",
+    ));
+    write(&dir, "x.txt", "x");
+    let value = |out: &str| {
+        let at = out.find("W=").map(|i| i + 2).unwrap_or(out.len());
+        out[at..]
+            .chars()
+            .take_while(char::is_ascii_hexdigit)
+            .collect::<String>()
+    };
+    let summary = run(&dir, &["--summary", "build"]);
+    assert!(summary.ok(), "{}", summary.combined());
+    let shown = value(&summary.stdout);
+    assert_eq!(shown.len(), 32, "{}", summary.combined());
+    let out = run(&dir, &["build"]);
+    assert!(out.ok(), "{}", out.combined());
+    assert_eq!(value(&out.stdout), shown, "{}", out.combined());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `generates` takes no `sh:` entry, a `sh:` entry no other key, and an
+/// empty one is no command, in either list.
+#[test]
+fn sh_entry_is_rejected_where_it_cannot_apply() {
+    for (entry, message) in [
+        (
+            "generates: [{sh: 'echo out/*'}]",
+            "generates does not support `sh:`",
+        ),
+        (
+            "sources: [{sh: 'echo src/*', exclude: 'src/tmp'}]",
+            "a `sh:` entry takes no other key",
+        ),
+        ("sources: [{sh: ''}]", "a `sh:` entry names no command"),
+        ("generates: [{sh: ' '}]", "a `sh:` entry names no command"),
+    ] {
+        let dir = scratch(&format!(
+            "version: '3'\ntasks:\n  build:\n    {entry}\n    cmds: ['true']\n"
+        ));
+        let out = run(&dir, &["build"]);
+        assert!(!out.ok(), "{entry}: {}", out.combined());
+        assert!(
+            out.combined().contains(message),
+            "{entry}: {}",
+            out.combined()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
 /// A `task:` reference in `sandbox.reads` is rejected rather than ignored.
 #[test]
 fn task_reference_in_sandbox_reads() {

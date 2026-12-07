@@ -445,10 +445,10 @@ impl<'a> Reach<'a> {
             format!("{} ", kind.field())
         };
         let mut items = Vec::new();
-        for (i, g) in globs.iter().enumerate() {
+        for (declared, g) in Glob::declared(raw_globs, globs) {
             if !g.is_reference() {
                 // A `task:` entry whose name rendered empty reads as a glob.
-                if let Some(r) = raw_globs.get(i).filter(|r| !r.task.is_empty()) {
+                if let Some(r) = declared.filter(|r| !r.task.is_empty()) {
                     return Err(CompileError::EmptyTaskReference {
                         task: t.name().to_string(),
                         field: kind.field().to_string(),

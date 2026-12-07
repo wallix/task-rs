@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- **`sources` and `sandbox.reads` accept `sh:` entries.** Use a command to
+  read project metadata such as `setup.py` or `cargo metadata` output and print
+  one file or glob per line. It runs outside the task's sandbox before setup
+  and deps. Within a run, Task reuses successful results for the same command,
+  directory and environment. A command that fails or prints no patterns is an
+  error. Existing Taskfiles keep their fingerprints.
+
 ## v4.14.1 - 2026-12-07
 
 - **HTTPS prefers hybrid post-quantum key exchange.** On CPUs that support

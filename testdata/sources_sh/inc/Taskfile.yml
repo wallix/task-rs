@@ -1,0 +1,9 @@
+version: '3'
+
+tasks:
+  # Runs in the include's dir, templated with its vars.
+  listed:
+    sources:
+      - sh: echo "{{.FILE}}"
+    cmds:
+      - echo listed

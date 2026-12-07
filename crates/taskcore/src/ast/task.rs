@@ -345,6 +345,13 @@ impl<'de> Deserialize<'de> for Task {
                     (None, cmds) => cmds.unwrap_or_default(),
                 };
 
+                // Output files may first appear when the task runs.
+                if raw.generates.iter().any(|g| !g.sh.is_empty()) {
+                    return Err(de::Error::custom(TaskfileDecodeError::message(
+                        "generates does not support `sh:`",
+                    )));
+                }
+
                 let dirs = if raw.dir.is_empty() {
                     Vec::new()
                 } else {

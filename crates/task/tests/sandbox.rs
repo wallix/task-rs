@@ -1263,3 +1263,33 @@ fn exclusions_keep_other_read_grants() {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+/// Printed patterns grant reads in `sources`, inherited `sources` and
+/// `sandbox.reads`. Unlisted files stay restricted, including the file
+/// the pattern command read outside the sandbox.
+#[test]
+fn sh_entries_open_what_they_print() {
+    for mode in ENFORCING.into_iter().filter(|m| available(m)) {
+        for task in ["sandboxed", "sandboxed-reference", "sandboxed-reads"] {
+            let dir = stage("sources_sh");
+            let r = run_with_env(&dir, &[task], &[("TASK_SANDBOX", mode)]);
+            assert!(r.ok(), "{mode} {task}: {}", r.combined());
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+        for task in ["sandboxed-unlisted", "sandboxed-list"] {
+            let dir = stage("sources_sh");
+            let r = run_with_env(&dir, &[task], &[("TASK_SANDBOX", mode)]);
+            assert!(
+                !r.ok(),
+                "{mode} {task}: expected a failure: {}",
+                r.combined()
+            );
+            assert!(
+                r.combined().contains("Permission denied"),
+                "{mode} {task}: {}",
+                r.combined()
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+}

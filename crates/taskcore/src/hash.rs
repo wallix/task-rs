@@ -357,6 +357,13 @@ fn encode_globs(enc: &mut Encoder, globs: &[ast::Glob]) -> Result<(), HashError>
             // apply to its own entries), so other lists hash as before.
             enc.str("\0group");
             enc.u64(u64::from(g.group));
+        } else if !g.sh.is_empty() {
+            // Defensive: a full compile expands the command, a fast one drops
+            // the entry, and a failed full compile errors before hashing. An
+            // unexpanded command is tagged in the `from` slot, like `task`
+            // below, so it hashes apart from an empty glob.
+            enc.str("\0sh");
+            enc.str(&g.sh);
         } else if g.task.is_empty() {
             enc.str(&g.from);
         } else {
@@ -733,6 +740,29 @@ mod tests {
         }
         assert_ne!(hash(&one).unwrap(), before);
         assert_ne!(hash(&one).unwrap(), hash(&two).unwrap());
+    }
+
+    #[test]
+    fn hash_changes_with_sh_entry() {
+        let base = sample_task();
+        let entry = |sh: &str| {
+            let mut t = base.clone();
+            t.sources.push(ast::Glob {
+                sh: sh.to_string(),
+                ..Default::default()
+            });
+            hash(&t).unwrap()
+        };
+        let mut empty = base.clone();
+        empty.sources.push(ast::Glob::default());
+        assert_ne!(entry("ls"), hash(&empty).unwrap());
+        assert_ne!(entry("ls"), entry("ls src"));
+        // A pattern a command printed hashes as one written in the list.
+        let mut printed = empty.clone();
+        if let Some(g) = printed.sources.last_mut() {
+            g.continues_entry = true;
+        }
+        assert_eq!(hash(&printed).unwrap(), hash(&empty).unwrap());
     }
 
     #[test]

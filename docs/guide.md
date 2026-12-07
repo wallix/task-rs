@@ -833,6 +833,22 @@ it. A path named without wildcards, such as `build/version.txt` next to
 sources are taken with `from:` or `task:` is not exempt from the taking task's
 own exclusions.
 
+Use `sh:` to derive source patterns from project metadata. The command prints
+one pattern per line. See [`sources`](reference/schema.md#sources) for when it
+runs and which inputs it can use.
+
+```yaml
+version: '3'
+
+tasks:
+  build:
+    sources:
+      - Cargo.toml
+      - sh: ./tools/crate-sources.sh mycrate
+    cmds:
+      - cargo build -p mycrate
+```
+
 If a task's own commands write files that its `sources` glob also matches, the
 sources checksum changes during the run. Task then prints a warning naming the
 files whose content changed and skips publishing the task's fingerprint and

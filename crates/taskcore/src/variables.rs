@@ -21,7 +21,7 @@ use crate::ast::{
     Caches, Cmd, Dep, Dialect, For, Glob, Location, Matrix, PendingCmd, Precondition, Task, Var,
     Vars,
 };
-use crate::compiler::{Compiler, CompilerError};
+use crate::compiler::{Compiler, CompilerError, GlobCommandError};
 use crate::env;
 use crate::execext;
 use crate::filepathext;
@@ -101,6 +101,17 @@ pub enum CompileError {
     },
     /// Glob expansion for a `for.from` clause failed.
     Glob(String),
+    /// A `sh:` entry in `sources` or `sandbox.reads` failed to expand.
+    GlobCommand {
+        /// The task whose entry it is.
+        task: String,
+        /// The field (`sources` or `sandbox.reads`).
+        field: String,
+        /// The entry's command, as written.
+        command: String,
+        /// What went wrong.
+        source: GlobCommandError,
+    },
     /// Compiling a task referenced by a `from:` clause failed.
     FromTask(String),
     /// The resolver found no task by the name a `from:` or `task:` entry
@@ -246,6 +257,12 @@ impl std::fmt::Display for CompileError {
                 "task: {task}: {field}: unsupported from: {from:?} (expected \"deps\" or \"cmds\")"
             ),
             Self::Glob(message) => write!(f, "task: glob expansion failed: {message}"),
+            Self::GlobCommand {
+                task,
+                field,
+                command,
+                source,
+            } => write!(f, "task: {task}: {field}: `sh: {command}`: {source}"),
             Self::FromTask(message) => write!(f, "{message}"),
             Self::TaskNotFound { name } => write!(f, "task: Task {name:?} does not exist"),
             Self::ReferencedTaskNotFound {
@@ -751,6 +768,61 @@ async fn compile_run(
             );
         }
     }
+    // Fast compilation omits command entries. Full compilation expands
+    // sandbox.reads for the task itself. A task reached only by reference
+    // contributes no read grants.
+    let dir = new.compute_dir();
+    let name = new.name().to_string();
+    let mut lists = vec![(
+        "sources",
+        evaluate_sh_vars,
+        &orig_task.sources,
+        &mut new.sources,
+    )];
+    if let (Some(orig), Some(rendered)) = (&orig_task.sandbox, &mut new.sandbox) {
+        let run = evaluate_sh_vars && late;
+        lists.push(("sandbox.reads", run, &orig.reads, &mut rendered.reads));
+    }
+    // A pending template error can leave the rendered command incomplete.
+    let failed = evaluate_sh_vars && cache.err().is_some();
+    // Copy the task environment only when a command needs it.
+    let mut env_list = None;
+    for (field, run, declared, globs) in lists {
+        if failed || declared.len() != globs.len() || declared.iter().all(|g| g.sh.is_empty()) {
+            continue;
+        }
+        for (declared, g) in declared.iter().zip(std::mem::take(globs)) {
+            if declared.sh.is_empty() {
+                globs.push(g);
+                continue;
+            }
+            if !run {
+                continue;
+            }
+            let printed = compiler
+                .glob_command(
+                    field,
+                    &g.sh,
+                    &dir,
+                    env_list
+                        .get_or_insert_with(|| env::get_from_vars(&env_vars, ctx.env_precedence))
+                        .clone(),
+                    logger,
+                )
+                .await
+                .map_err(|source| CompileError::GlobCommand {
+                    task: name.clone(),
+                    field: field.to_string(),
+                    command: declared.sh.clone(),
+                    source,
+                })?;
+            globs.extend(printed.into_iter().enumerate().map(|(i, glob)| Glob {
+                glob,
+                continues_entry: i > 0,
+                ..Default::default()
+            }));
+        }
+    }
     new.env = Some(env_vars);
 
     if !orig_task.sources.is_empty() {
@@ -1199,20 +1271,18 @@ pub(crate) fn has_from_entries(globs: &[Glob]) -> bool {
 /// The field name `sandbox.writes` errors carry.
 pub(crate) const SANDBOX_WRITES: &str = "sandbox.writes";
 
-/// Rejects task names that render empty. `replace_globs` preserves entry
-/// order, so `orig` and `rendered` correspond entry for entry.
+/// Rejects task names that render empty.
 fn check_task_references(
     task: &Task,
     field: &str,
     orig: &[Glob],
     rendered: &[Glob],
 ) -> Result<(), CompileError> {
-    match orig
-        .iter()
-        .zip(rendered)
-        .find(|(o, r)| !o.task.is_empty() && r.task.is_empty())
-    {
-        Some((o, _)) => Err(CompileError::EmptyTaskReference {
+    let empty = Glob::declared(orig, rendered)
+        .filter_map(|(o, r)| o.filter(|o| !o.task.is_empty() && r.task.is_empty()))
+        .next();
+    match empty {
+        Some(o) => Err(CompileError::EmptyTaskReference {
             task: task.name().to_string(),
             field: field.to_string(),
             template: o.task.clone(),
@@ -2522,5 +2592,243 @@ mod tests {
         .await
         .unwrap();
         assert!(fast.source_hash.is_empty());
+    }
+
+    fn sh_entry(sh: &str) -> Glob {
+        Glob {
+            sh: sh.to_string(),
+            ..Default::default()
+        }
+    }
+
+    fn plain(glob: &str) -> Glob {
+        Glob {
+            glob: glob.to_string(),
+            ..Default::default()
+        }
+    }
+
+    /// A `sh:` entry becomes the patterns its command prints, sorted and
+    /// deduplicated, in place, in `sources` and `sandbox.reads`; the command
+    /// is templated and sees the task's env.
+    #[tokio::test]
+    async fn sh_entries_expand_to_the_printed_patterns() {
+        let mut vars = Vars::new();
+        vars.set("EXT".to_string(), string_var("rs"));
+        let mut task_env = Vars::new();
+        task_env.set("SUB".to_string(), string_var("core"));
+        let orig = Task {
+            task: "build".to_string(),
+            sources: vec![
+                plain("Cargo.toml"),
+                sh_entry("printf '%s/**/*.{{.EXT}}\\n\\nb/*\\nb/*\\n' \"$SUB\""),
+                Glob {
+                    glob: "target/**".to_string(),
+                    negate: true,
+                    ..Default::default()
+                },
+            ],
+            sandbox: Some(crate::ast::Sandbox {
+                reads: vec![sh_entry("echo .git/HEAD")],
+                ..Default::default()
+            }),
+            env: Some(task_env),
+            ..Default::default()
+        };
+        let env = Vars::new();
+        let c = compiler();
+        let mut logger = silent_logger();
+        let out = compiled_task(&orig, vars.clone(), true, &ctx(&env), &c, &mut logger)
+            .await
+            .unwrap();
+        let shown: Vec<(&str, bool, bool)> = out
+            .sources
+            .iter()
+            .map(|g| (g.glob.as_str(), g.negate, g.continues_entry))
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                ("Cargo.toml", false, false),
+                ("b/*", false, false),
+                ("core/**/*.rs", false, true),
+                ("target/**", true, false),
+            ]
+        );
+        assert!(out.sources.iter().all(|g| g.sh.is_empty()));
+        assert_eq!(out.sandbox.unwrap().reads, [plain(".git/HEAD")]);
+
+        // Without `sh:` evaluation the command does not run: no entry.
+        let fast = compiled_task(&orig, vars, false, &ctx(&env), &c, &mut logger)
+            .await
+            .unwrap();
+        let globs: Vec<&str> = fast.sources.iter().map(|g| g.glob.as_str()).collect();
+        assert_eq!(globs, ["Cargo.toml", "target/**"]);
+        assert!(fast.sandbox.unwrap().reads.is_empty());
+    }
+
+    /// Full and referenced-task compilations share the result until cache reset.
+    #[tokio::test]
+    async fn sh_entry_command_runs_once() {
+        let dir = std::path::PathBuf::from(crate::fingerprint::testutil::tmp());
+        let orig = Task {
+            task: "build".to_string(),
+            dirs: vec![dir.to_string_lossy().into_owned()],
+            sources: vec![sh_entry("echo run >> runs; echo '*.c'")],
+            ..Default::default()
+        };
+        let env = Vars::new();
+        let c = compiler();
+        let mut logger = silent_logger();
+        let runs = || {
+            std::fs::read_to_string(dir.join("runs"))
+                .unwrap()
+                .lines()
+                .count()
+        };
+        for _ in 0..2 {
+            let out = compiled_task(&orig, Vars::new(), true, &ctx(&env), &c, &mut logger)
+                .await
+                .unwrap();
+            assert_eq!(out.sources, [plain("*.c")]);
+            reached_task(&orig, Vars::new(), &ctx(&env), &c, &mut logger)
+                .await
+                .unwrap();
+        }
+        assert_eq!(runs(), 1);
+        c.reset_cache();
+        compiled_task(&orig, Vars::new(), true, &ctx(&env), &c, &mut logger)
+            .await
+            .unwrap();
+        assert_eq!(runs(), 2);
+    }
+
+    /// A template error in `desc` or `env` prevents the pattern command from running.
+    #[tokio::test]
+    async fn sh_entry_skipped_when_a_template_fails() {
+        let dir = std::path::PathBuf::from(crate::fingerprint::testutil::tmp());
+        let marker = dir.join("ran");
+        let failing = "{{index .NOPE 3}}";
+        let mut env_failing = Vars::new();
+        env_failing.set("X".to_string(), string_var(failing));
+        let base = Task {
+            task: "build".to_string(),
+            dirs: vec![dir.to_string_lossy().into_owned()],
+            sources: vec![sh_entry("touch ran; echo '*.c'")],
+            ..Default::default()
+        };
+        let tasks = [
+            Task {
+                desc: failing.to_string(),
+                ..base.clone()
+            },
+            Task {
+                env: Some(env_failing),
+                ..base
+            },
+        ];
+        let env = Vars::new();
+        let c = compiler();
+        let mut logger = silent_logger();
+        for orig in tasks {
+            let Err(err) =
+                compiled_task(&orig, Vars::new(), true, &ctx(&env), &c, &mut logger).await
+            else {
+                panic!("expected a template error");
+            };
+            assert!(matches!(err, CompileError::Template(_)), "{err}");
+            assert!(!marker.exists());
+        }
+    }
+
+    /// A command that fails, prints nothing, prints non-UTF-8 output or prints
+    /// a `value:` line is an error naming the task, the field and the entry.
+    #[tokio::test]
+    async fn sh_entry_errors_name_the_entry() {
+        let env = Vars::new();
+        let c = compiler();
+        let mut logger = silent_logger();
+        for (sh, message) in [
+            (
+                "exit 3",
+                "task: build: sources: `sh: exit 3`: command failed: ",
+            ),
+            (
+                "echo",
+                "task: build: sources: `sh: echo`: the command printed no pattern",
+            ),
+            (
+                "printf '\\377\\n'",
+                "task: build: sources: `sh: printf '\\377\\n'`: \
+                 the command's output is not UTF-8",
+            ),
+            (
+                "printf 'a\\nvalue:x\\n'",
+                "task: build: sources: `sh: printf 'a\\nvalue:x\\n'`: \
+                 the command printed \"value:x\", not a pattern",
+            ),
+            (
+                "{{.UNSET}}",
+                "task: build: sources: `sh: {{.UNSET}}`: the command rendered empty",
+            ),
+        ] {
+            let orig = Task {
+                task: "build".to_string(),
+                sources: vec![sh_entry(sh)],
+                ..Default::default()
+            };
+            let Err(err) =
+                compiled_task(&orig, Vars::new(), true, &ctx(&env), &c, &mut logger).await
+            else {
+                panic!("{sh}: expected an error");
+            };
+            assert!(err.to_string().starts_with(message), "{err}");
+        }
+        let orig = Task {
+            task: "build".to_string(),
+            sandbox: Some(crate::ast::Sandbox {
+                reads: vec![sh_entry("false")],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let Err(err) = compiled_task(&orig, Vars::new(), true, &ctx(&env), &c, &mut logger).await
+        else {
+            panic!("expected an error");
+        };
+        assert!(
+            err.to_string()
+                .starts_with("task: build: sandbox.reads: `sh: false`: command failed: "),
+            "{err}"
+        );
+    }
+
+    /// A `task:` entry after a `sh:` one is still checked against its own
+    /// declaration.
+    #[tokio::test]
+    async fn empty_task_reference_after_a_sh_entry() {
+        let orig = Task {
+            task: "build".to_string(),
+            sources: vec![
+                sh_entry("printf 'a\\nb\\n'"),
+                Glob {
+                    task: "{{.MISSING}}".to_string(),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let env = Vars::new();
+        let c = compiler();
+        let mut logger = silent_logger();
+        let mut vars = Vars::new();
+        vars.set("MISSING".to_string(), string_var(""));
+        let Err(err) = compiled_task(&orig, vars, true, &ctx(&env), &c, &mut logger).await else {
+            panic!("expected an error");
+        };
+        assert!(
+            matches!(err, CompileError::EmptyTaskReference { .. }),
+            "{err}"
+        );
     }
 }

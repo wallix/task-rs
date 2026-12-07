@@ -537,8 +537,9 @@ impl Cache {
         list.iter().map(|s| self.replace(s)).collect()
     }
 
-    /// Renders each entry's glob, fingerprint, task name and vars, preserving
-    /// the other fields. Returns an empty list on a prior error or empty input.
+    /// Renders each entry's glob, fingerprint, task name, vars and `sh:`
+    /// command, preserving the other fields. Returns an empty list on a prior
+    /// error or empty input.
     pub fn replace_globs(&mut self, globs: &[Glob]) -> Vec<Glob> {
         if self.err.is_some() || globs.is_empty() {
             return Vec::new();
@@ -552,6 +553,8 @@ impl Cache {
                 from: g.from.clone(),
                 task: self.replace(&g.task),
                 vars: g.vars.as_ref().and_then(|v| self.replace_vars(v)),
+                sh: self.replace(&g.sh),
+                continues_entry: g.continues_entry,
                 group: g.group,
                 folded: g.folded,
             })

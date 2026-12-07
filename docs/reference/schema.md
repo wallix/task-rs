@@ -579,6 +579,49 @@ tasks:
 An entry can also copy another task's sources with `from:` or `task:`; see
 [`cache`](#cache).
 
+Use `sh:` to derive source patterns from project metadata such as `setup.py`
+or the output of `cargo metadata`.
+
+```yaml
+tasks:
+  package:
+    sources:
+      - setup.py
+      - sh: python3 tools/package-dirs.py setup.py
+    cmds:
+      - python3 -m build
+```
+
+Print one file or glob pattern per line of UTF-8 output. Task trims each line,
+skips blanks and replaces the entry with the sorted, deduplicated patterns.
+Relative paths resolve from the task directory. Each pattern is an include.
+Use `exclude:` entries for exclusions. A line starting with `value:` is an
+error. The source checksum covers the patterns and matching files, so reordering
+the output preserves the checksum.
+
+The expanded sources feed the up-to-date check, `{{.CHECKSUM}}`, the cache key,
+`--status`, `for: sources` and sandbox read permissions. Tasks that inherit
+sources through `from:` or `task:` get the expanded patterns too. Use `sh:` as
+the entry's only key. `generates` does not accept `sh:`.
+
+- Task renders the command as a template and runs it in the task directory
+  with the task's environment, including `env` and `dotenv`.
+- Like `sh:` variables, source commands run during compilation, before the
+  task's `setup`, `deps`, `if:` and up-to-date check. Any files the command
+  needs must already exist. `--status` also runs source commands, and
+  `--summary` uses them to compute the source checksum, but lists commands
+  without them, so a `for: sources` loop there omits their files. Keep
+  commands cheap and have them print the same list for the same tree.
+- Within a run, compilations and task references reuse a successful result for
+  the same rendered command, directory and environment. Each `--watch` round
+  starts with a fresh cache.
+- The command runs outside the task sandbox and can read any file accessible
+  to the process. Reading a file here does not add it to `sources`. If the
+  task's own commands also read it, list it separately, as with `setup.py`
+  above.
+- If the command fails or prints no patterns, Task reports the task and entry
+  that failed.
+
 An `exclude:` entry removes every listed path its pattern matches, however a
 wildcard include reached it. Unlike an include's, its wildcards and `**` also
 match names beginning with a dot: `exclude: web/**` removes `web/.cache/x`
@@ -1048,6 +1091,9 @@ only; the folded-in ones are left out.
 | -------- | -------------------------- | --------------------------------------------------------------------------------------------- |
 | `reads`  | `[]glob`                   | Files the commands may also read, not fingerprinted (e.g. `.git/**`); no `from:` or `task:`   |
 | `writes` | `[]string \| {task, vars}` | Directories the commands may change freely, relative to the task directory, or `{task, vars}` |
+
+Use `sh:` in `reads` to grant access to paths matching the patterns a command
+prints. The output format is the same as for [`sources`](#sources).
 
 What a command can change inside the root directory:
 

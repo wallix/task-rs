@@ -1,0 +1,198 @@
+version: '3'
+
+# Runs its task in a/, with FILE set.
+includes:
+  inc:
+    taskfile: inc
+    dir: a
+    vars: {FILE: x.txt}
+
+tasks:
+  # The trees pkgs.txt names. The command reads pkgs.txt, listed as a source.
+  build:
+    sources:
+      - pkgs.txt
+      - sh: sed 's|$|/**/*.txt|' pkgs.txt
+    cmds:
+      - echo built
+
+  # Reads what build reads.
+  test:
+    sources:
+      - task: build
+      - t.txt
+    cmds:
+      - echo tested
+
+  # Exclude b/** even when a printed pattern matches its files.
+  excluding:
+    sources:
+      - sh: sed 's|$|/**/*.txt|' pkgs.txt
+      - exclude: b/**
+    cmds:
+      - echo excluding
+
+  # References reaching their own task, each with a command.
+  ping:
+    sources:
+      - task: pong
+      - sh: echo a/x.txt
+    cmds:
+      - echo ping
+  pong:
+    sources:
+      - task: ping
+      - sh: echo b/y.txt
+    cmds:
+      - echo pong
+
+  # The command runs in the task directory, with its vars and env.
+  sub:
+    dir: a
+    vars: {EXT: txt}
+    env: {STEM: x}
+    sources:
+      - sh: echo "$STEM.{{.EXT}}"
+    cmds:
+      - echo sub
+
+  # Lines are trimmed, and blank ones skipped.
+  trimmed:
+    sources:
+      - sh: "printf '  \\n a/x.txt \\n\\n'"
+    cmds:
+      - echo trimmed
+
+  # globs.lst is no source: reordering its lines changes nothing.
+  reordered:
+    sources:
+      - sh: cat globs.lst
+    cmds:
+      - echo reordered
+
+  # `for: sources` iterates the printed patterns' files.
+  looped:
+    sources:
+      - sh: sed 's|$|/**/*.txt|' pkgs.txt
+    cmds:
+      - for: sources
+        cmd: echo item={{.ITEM}}
+
+  # Each watch round prints the list anew: after pkgs.txt names c, a change
+  # to c/z.txt runs the task again.
+  watched:
+    watch: true
+    sources:
+      - pkgs.txt
+      - sh: sed 's|$|/**/*.txt|' pkgs.txt
+    cmds:
+      - echo run >> runs.txt
+
+  # One run of the command for the task and the two tasks referencing it.
+  counted:
+    sources:
+      - sh: echo run >> {{.ROOT_DIR}}/runs; echo a/x.txt
+    cmds:
+      - echo counted
+  counted-twice:
+    sources:
+      - task: counted
+    cmds:
+      - echo twice
+  counted-thrice:
+    sources:
+      - task: counted
+      - t.txt
+    cmds:
+      - echo thrice
+  count:
+    deps: [counted, counted-twice, counted-thrice]
+
+  # globs.lst is no source: the command reads it outside the sandbox.
+  sandboxed:
+    sources:
+      - sh: cat globs.lst
+    sandbox: true
+    cmds:
+      - cat a/x.txt b/y.txt
+  sandboxed-list:
+    sources:
+      - sh: cat globs.lst
+    sandbox: true
+    cmds:
+      - cat globs.lst
+  sandboxed-unlisted:
+    sources:
+      - sh: cat globs.lst
+    sandbox: true
+    cmds:
+      - cat c/z.txt
+  sandboxed-reference:
+    sources:
+      - task: sandboxed
+    sandbox: true
+    cmds:
+      - cat b/y.txt
+  sandboxed-reads:
+    sources: [t.txt]
+    sandbox:
+      reads:
+        - sh: cat globs.lst
+    cmds:
+      - cat a/x.txt t.txt
+
+  # Reads of a task reached only through a reference grant nothing: their
+  # command does not run.
+  reads-unrun:
+    sources: [t.txt]
+    sandbox:
+      reads:
+        - sh: touch reads-ran; exit 3
+    cmds:
+      - echo reads-unrun
+  uses-reads-unrun:
+    sources:
+      - task: reads-unrun
+    cmds:
+      - echo uses-reads-unrun
+
+  # A reference after a `sh:` entry printing two patterns is checked against
+  # its own declaration in the reached task.
+  leaf:
+    sources: [t.txt]
+  after-sh:
+    vars: {NAME: leaf}
+    sources:
+      - sh: printf 'a/x.txt\nb/y.txt\n'
+      - task: '{{.NAME}}'
+  uses-after-sh:
+    sources:
+      - task: after-sh
+    cmds:
+      - echo uses-after-sh
+  empty-after-sh:
+    vars: {NAME: ''}
+    sources:
+      - sh: printf 'a/x.txt\nb/y.txt\n'
+      - task: '{{.NAME}}'
+  uses-empty-after-sh:
+    sources:
+      - task: empty-after-sh
+    cmds:
+      - echo uses-empty-after-sh
+
+  fails:
+    sources:
+      - sh: echo a/x.txt; exit 3
+    cmds:
+      - echo fails
+  silent:
+    sources:
+      - sh: 'true'
+    cmds:
+      - echo silent
+  uses-fails:
+    sources:
+      - task: fails
+    cmds:
+      - echo uses-fails

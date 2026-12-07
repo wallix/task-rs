@@ -50,7 +50,7 @@ pub mod passes {
 }
 
 #[cfg(test)]
-mod testutil {
+pub(crate) mod testutil {
     use std::fs;
     use std::path::Path;
     use std::sync::atomic::{AtomicU64, Ordering};

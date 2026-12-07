@@ -83,6 +83,47 @@ pub struct Compiler {
     pub env_precedence: bool,
     /// Cache of dynamic-variable command output, keyed by the command string.
     dynamic_cache: Arc<Mutex<HashMap<String, String>>>,
+    /// The patterns each `sh:` entry command printed ([`Self::glob_command`]).
+    glob_cache: Arc<Mutex<HashMap<GlobCommand, GlobCell>>>,
+}
+
+/// Cache key for a `sh:` pattern command.
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct GlobCommand {
+    command: String,
+    dir: std::path::PathBuf,
+    env: Vec<String>,
+}
+
+/// Concurrent compilations share the first successful result.
+type GlobCell = Arc<tokio::sync::OnceCell<Vec<String>>>;
+
+/// Errors expanding a `sh:` entry in `sources` or `sandbox.reads`.
+#[derive(Debug)]
+pub enum GlobCommandError {
+    /// The command rendered empty.
+    NoCommand,
+    /// The command failed.
+    Failed(Box<execext::Error>),
+    /// Its output is not UTF-8.
+    NotUtf8,
+    /// It printed no pattern.
+    Empty,
+    /// It printed a `value:` line, which `sources` reads as a checksum value
+    /// rather than a pattern.
+    ValueLine(String),
+}
+
+impl std::fmt::Display for GlobCommandError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NoCommand => write!(f, "the command rendered empty"),
+            Self::Failed(source) => write!(f, "command failed: {source}"),
+            Self::NotUtf8 => write!(f, "the command's output is not UTF-8"),
+            Self::Empty => write!(f, "the command printed no pattern"),
+            Self::ValueLine(line) => write!(f, "the command printed {line:?}, not a pattern"),
+        }
+    }
 }
 
 impl Compiler {
@@ -103,12 +144,17 @@ impl Compiler {
             taskfile_vars,
             env_precedence,
             dynamic_cache: Arc::new(Mutex::new(HashMap::new())),
+            glob_cache: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
-    /// Clears the dynamic-variable cache. Ports Go `ResetCache`.
+    /// Clears the dynamic-variable cache, and the patterns of `sh:` entries.
+    /// Ports Go `ResetCache`.
     pub fn reset_cache(&self) {
         if let Ok(mut cache) = self.dynamic_cache.lock() {
+            cache.clear();
+        }
+        if let Ok(mut cache) = self.glob_cache.lock() {
             cache.clear();
         }
     }
@@ -403,6 +449,87 @@ impl Compiler {
         Ok(trimmed)
     }
 
+    /// Runs a `sources` or `sandbox.reads` command outside the sandbox in
+    /// `dir` with `env_list`. Each trimmed, nonblank stdout line is a pattern.
+    /// Sorting and deduplicating keeps the fingerprint independent of output order.
+    /// Compilations and task references reuse successful results for the same
+    /// command, directory and environment until [`Self::reset_cache`]. Callers
+    /// retry failures.
+    pub async fn glob_command(
+        &self,
+        field: &str,
+        command: &str,
+        dir: &std::path::Path,
+        env_list: Vec<String>,
+        logger: &mut Logger,
+    ) -> Result<Vec<String>, GlobCommandError> {
+        if command.trim().is_empty() {
+            return Err(GlobCommandError::NoCommand);
+        }
+        let key = GlobCommand {
+            command: command.to_string(),
+            dir: dir.to_path_buf(),
+            env: env_list,
+        };
+        // A poisoned cache still lets the caller run the command.
+        let cell = match self.glob_cache.lock() {
+            Ok(mut cache) => Arc::clone(cache.entry(key.clone()).or_default()),
+            Err(_) => GlobCell::default(),
+        };
+        let result = cell
+            .get_or_try_init(|| async {
+                let stdout = SharedBuf::default();
+                let opts = RunCommandOptions {
+                    command: key.command.clone(),
+                    dir: Some(key.dir.clone()),
+                    env: split_env(key.env.clone()),
+                    posix_opts: Vec::new(),
+                    bash_opts: Vec::new(),
+                    stdout: execext::Stdio::Capture(Box::new(stdout.clone())),
+                    stderr: execext::Stdio::Inherit,
+                    sandbox: None,
+                };
+                execext::run_command(opts)
+                    .await
+                    .map_err(|e| GlobCommandError::Failed(Box::new(e)))?;
+                let output = String::from_utf8(stdout.into_bytes())
+                    .map_err(|_| GlobCommandError::NotUtf8)?;
+                let mut globs: Vec<String> = output
+                    .lines()
+                    .map(str::trim)
+                    .filter(|line| !line.is_empty())
+                    .map(str::to_string)
+                    .collect();
+                if let Some(line) = globs.iter().find(|g| g.starts_with("value:")) {
+                    return Err(GlobCommandError::ValueLine(line.clone()));
+                }
+                globs.sort_unstable();
+                globs.dedup();
+                if globs.is_empty() {
+                    return Err(GlobCommandError::Empty);
+                }
+                logger.verbose_errf(
+                    Color::Magenta,
+                    &format!("task: {field} command: {command:?} result: {globs:?}\n"),
+                );
+                Ok(globs)
+            })
+            .await;
+        match result {
+            Ok(globs) => Ok(globs.clone()),
+            Err(e) => {
+                // Drop the empty cell so the cache holds successes only, unless
+                // a reset or a concurrent caller has replaced it already.
+                if let Ok(mut cache) = self.glob_cache.lock()
+                    && cache.get(&key).is_some_and(|c| Arc::ptr_eq(c, &cell))
+                {
+                    cache.remove(&key);
+                }
+                Err(e)
+            }
+        }
+    }
+
     /// Builds the special variables injected into every compilation
     /// (`TASK_EXE`, `ROOT_DIR`, `TASK`, …). Ports Go `getSpecialVars`.
     fn special_vars(&self, task: Option<&Task>, call: Option<&Call>) -> Vec<(String, String)> {
@@ -505,10 +632,13 @@ struct SharedBuf(Arc<Mutex<Vec<u8>>>);
 impl SharedBuf {
     /// Consumes the buffer and returns its contents as a lossy UTF-8 string.
     fn into_string(self) -> String {
-        match self.0.lock() {
-            Ok(guard) => String::from_utf8_lossy(&guard).into_owned(),
-            Err(poisoned) => String::from_utf8_lossy(&poisoned.into_inner()).into_owned(),
-        }
+        String::from_utf8_lossy(&self.into_bytes()).into_owned()
+    }
+
+    /// Consumes the buffer and returns its contents.
+    fn into_bytes(self) -> Vec<u8> {
+        let mut guard = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        std::mem::take(&mut *guard)
     }
 }
 
@@ -685,5 +815,26 @@ mod tests {
         let err = c.get_taskfile_variables(&mut logger).await.unwrap_err();
         assert!(matches!(err, CompilerError::DynamicVar { .. }));
         assert!(err.to_string().contains("failed"));
+    }
+
+    /// A failed `sh:` entry command leaves no cell behind; a success stays.
+    #[tokio::test]
+    async fn glob_command_caches_successes_only() {
+        let c = compiler(Vars::new(), Vars::new());
+        let mut logger = silent_logger();
+        let dir = std::env::temp_dir();
+        let cached = |c: &Compiler| c.glob_cache.lock().unwrap().len();
+        let err = c
+            .glob_command("sources", "exit 3", &dir, Vec::new(), &mut logger)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, GlobCommandError::Failed(_)), "{err}");
+        assert_eq!(cached(&c), 0);
+        let globs = c
+            .glob_command("sources", "echo a", &dir, Vec::new(), &mut logger)
+            .await
+            .unwrap();
+        assert_eq!(globs, ["a"]);
+        assert_eq!(cached(&c), 1);
     }
 }

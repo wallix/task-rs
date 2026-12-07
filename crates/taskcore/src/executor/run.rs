@@ -656,20 +656,21 @@ impl Executor {
         )?)
     }
 
-    /// Builds `--summary` from the fast compile, which runs no `sh:` vars,
-    /// against the current tree without setup. For `from:` or `task:` sources,
-    /// takes `CHECKSUM` from the full compile: only it resolves references,
-    /// evaluating the task's and referenced tasks' `sh:` vars as `--status`
-    /// does, and reporting errors as a run would. Without references, or when
-    /// the run refuses `CHECKSUM`, hashes sources templated from `sh:` vars
-    /// as the fast compile renders them.
+    /// Builds `--summary` against the current tree without running setup.
+    /// The fast compile lists commands without evaluating `sh:` variables.
+    /// For `from:`, `task:` or `sh:` sources, a full compile supplies `CHECKSUM`.
+    /// It resolves references, runs pattern commands and evaluates the task's
+    /// and referenced tasks' `sh:` variables as `--status` does. With no such
+    /// sources or if the run refuses `CHECKSUM`, the summary hashes the sources
+    /// as the fast compile rendered them. Other compilation errors propagate.
     async fn summary_task(&self, call: &Call) -> Result<Task, ExecutorError> {
         let (orig, wildcards) = self.get_task_with_match(call)?;
         let fast = self.fast_compiled_task(call).await?;
         let fast = self
             .resolve_for(call, &orig, &wildcards, fast, false)
             .await?;
-        let full = if variables::has_from_entries(&orig.sources) {
+        let computed = |g: &crate::ast::Glob| g.is_reference() || !g.sh.is_empty();
+        let full = if orig.sources.iter().any(computed) {
             match self.compiled_task(call).await {
                 Ok(full) => Some(
                     self.resolve_for(call, &orig, &wildcards, full, true)

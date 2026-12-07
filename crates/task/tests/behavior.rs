@@ -955,6 +955,52 @@ fn parallel_from_deps_globs_are_not_cyclic() {
     );
 }
 
+// Each watch round rereads the source list and watches newly listed trees.
+#[cfg(unix)]
+#[test]
+fn watch_reruns_a_sources_command() {
+    let dir = stage("sources_sh");
+    let child = spawn_in_own_group(&dir, "watched");
+    let runs = dir.join("runs.txt");
+    wait_for(&runs);
+    let count = || {
+        std::fs::read_to_string(&runs)
+            .unwrap_or_default()
+            .lines()
+            .count()
+    };
+    // Repeat the write because watch registers directories after each run.
+    let rerun_on = |path: &str, content: &dyn Fn(usize) -> String, want: usize| {
+        for i in 0..40 {
+            std::fs::write(dir.join(path), content(i)).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(250));
+            if count() >= want {
+                return true;
+            }
+        }
+        false
+    };
+    let pkgs = |i: usize| {
+        if i.is_multiple_of(2) {
+            "a\nc\n"
+        } else {
+            "c\na\n"
+        }
+        .to_string()
+    };
+    let listed = rerun_on("pkgs.txt", &pkgs, 2);
+    let followed = listed && rerun_on("c/z.txt", &|i| format!("{i}\n"), 3);
+    signal_pid(&child, libc::SIGTERM);
+    let o = child.wait_with_output().expect("wait for task");
+    let out = format!(
+        "{}{}",
+        String::from_utf8_lossy(&o.stdout),
+        String::from_utf8_lossy(&o.stderr)
+    );
+    assert!(listed, "no re-run on a change to pkgs.txt: {out}");
+    assert!(followed, "no re-run on a change the new list covers: {out}");
+}
+
 // Watch mode follows a task's deferred `task:` calls as they run, rendered,
 // rather than looking up their unrendered name: a change to what such a call
 // reads re-runs the task.
