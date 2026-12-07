@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## v4.15.0 - 2026-12-07
+
 - **`sources` and `sandbox.reads` accept `sh:` entries.** Use a command to
   read project metadata such as `setup.py` or `cargo metadata` output and print
   one file or glob per line. It runs outside the task's sandbox before setup
