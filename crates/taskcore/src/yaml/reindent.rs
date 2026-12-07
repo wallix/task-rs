@@ -228,6 +228,27 @@ impl<'a> Reindent<'a> {
     }
 }
 
+/// Finds the first document marker (`---` or `...` at column 0) on a line
+/// after the opening quote at byte offset `from`.
+pub(crate) fn document_marker_after(text: &str, from: usize) -> Option<Mark> {
+    let mut pos = from;
+    loop {
+        let rest = text.get(pos..)?;
+        let next = pos
+            .saturating_add(rest.find(['\n', '\r'])?)
+            .saturating_add(1);
+        // A CRLF is one break.
+        pos = if text.get(next.saturating_sub(1)..next.saturating_add(1)) == Some("\r\n") {
+            next.saturating_add(1)
+        } else {
+            next
+        };
+        if is_document_marker(text.get(pos..)?) {
+            return mark_of(text, pos);
+        }
+    }
+}
+
 /// The mark of byte `index` of `text`.
 fn mark_of(text: &str, index: usize) -> Option<Mark> {
     let start = line_start(text, index);

@@ -112,12 +112,22 @@ impl<'input> Loader<'input> {
             let (event, span) = match parser.next_event() {
                 Some(Ok(next)) => next,
                 Some(Err(err)) => {
+                    let mut mark = self.mark_at(err.marker());
                     let info = match err.kind() {
                         // libyaml's wording.
                         ErrorKind::UnknownAnchor => "unknown anchor".to_string(),
+                        // granit-parser points to the opening quote. Match libyaml
+                        // by pointing to the document marker.
+                        ErrorKind::DocumentIndicatorInQuotedScalar => {
+                            if let Some(marker) =
+                                super::reindent::document_marker_after(self.input, mark.index)
+                            {
+                                mark = marker;
+                            }
+                            "unexpected document indicator in quoted scalar".to_string()
+                        }
                         _ => err.info(),
                     };
-                    let mark = self.mark_at(err.marker());
                     let in_flow = matches!(
                         frames.last(),
                         Some(Frame::Mapping { flow: true, .. } | Frame::Sequence { flow: true })

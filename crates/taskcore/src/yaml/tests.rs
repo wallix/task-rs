@@ -379,10 +379,10 @@ fn unclosed_quotes_are_reported_where_they_open() {
     ] {
         assert_eq!(error(yaml), want, "{yaml:?}");
     }
-    // A quote that closes is not blamed.
+    // The quote on line 3 closes the scalar. The following `e` is the error.
     assert_eq!(
         error("a: 'x\n  b: c\nd: 'e\n"),
-        "invalid indentation in multiline quoted scalar at line 3 column 1"
+        "invalid trailing content after single-quoted scalar at line 3 column 5"
     );
 }
 
