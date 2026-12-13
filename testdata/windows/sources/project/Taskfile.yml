@@ -1,0 +1,13 @@
+version: '3'
+
+tasks:
+  default:
+    sources:
+      - Taskfile.yml
+      - ../shared.txt
+    generates:
+      - glob: 'stamp*'
+        fingerprint: stamp.txt
+    cmds:
+      - echo built
+      - echo built > stamp.txt

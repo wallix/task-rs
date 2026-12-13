@@ -56,7 +56,7 @@ fn add_file_to_zip<W: Write + std::io::Seek>(
         return Ok(());
     }
 
-    let rel = file_path.strip_prefix(base_dir).map_err(|_| {
+    let rel = crate::filepathext::strip_dir(file_path, base_dir).ok_or_else(|| {
         CacheError::msg(format!(
             "file {file_path:?} is outside project root {base_dir:?}"
         ))
@@ -707,6 +707,31 @@ mod tests {
         let got = extract_archive(&zip_path, &dst, &RestorePolicy::default()).unwrap();
         assert_eq!(got.meta, meta);
         assert_eq!(fs::read(dst.join("out.txt")).unwrap(), b"hello");
+    }
+
+    /// A canonical `\\?\` project root holds the files the walk lists.
+    #[cfg(windows)]
+    #[test]
+    fn windows_archives_accept_either_root_spelling() {
+        let src = tempdir();
+        fs::write(src.join("out.txt"), b"hello").unwrap();
+        let verbatim = fs::canonicalize(&src).unwrap();
+        let plain = crate::filepathext::simplify(&verbatim.to_string_lossy()).into_owned();
+        let listed = crate::filepathext::join_glob(&plain, "out.txt");
+        let meta = CacheMeta::default();
+        for (root, file) in [
+            (verbatim.clone(), listed.clone()),
+            (
+                PathBuf::from(&plain),
+                format!(r"{}\out.txt", verbatim.display()),
+            ),
+        ] {
+            let zip_path = src.join("cache.zip");
+            write_archive(&zip_path, &root, &[file], &meta).unwrap();
+            let dst = tempdir();
+            extract_archive(&zip_path, &dst, &RestorePolicy::default()).unwrap();
+            assert_eq!(fs::read(dst.join("out.txt")).unwrap(), b"hello");
+        }
     }
 
     type Zw = ZipWriter<Cursor<Vec<u8>>>;

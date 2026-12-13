@@ -14,15 +14,16 @@ use crate::sysinfo;
 
 /// Returns the default directory given an entrypoint or directory.
 ///
-/// When `dir` is set it is made absolute and returned. When both are empty the
-/// directory defaults to the current working directory. When only `entrypoint`
-/// is set the directory is left blank so that it can later be derived from the
-/// resolved entrypoint.
+/// When `dir` is set it is made absolute and returned, without the verbatim
+/// prefix canonicalizing adds on Windows ([`filepathext::simplify`]). When
+/// both are empty the directory defaults to the current working directory.
+/// When only `entrypoint` is set the directory is left blank so that it can
+/// later be derived from the resolved entrypoint.
 pub fn default_dir(entrypoint: &str, dir: &str) -> String {
     if !dir.is_empty() {
         return std::fs::canonicalize(dir)
             .or_else(|_| abs(dir))
-            .map(|p| p.to_string_lossy().into_owned())
+            .map(|p| filepathext::simplify(&p.to_string_lossy()).into_owned())
             .unwrap_or_default();
     }
 
@@ -42,7 +43,7 @@ pub fn default_dir(entrypoint: &str, dir: &str) -> String {
 /// directory is the parent of the resolved entrypoint.
 pub fn resolve_dir(entrypoint: &str, resolved_entrypoint: &str, dir: &str) -> io::Result<String> {
     if !entrypoint.is_empty() && !dir.is_empty() {
-        return Ok(abs(dir)?.to_string_lossy().into_owned());
+        return Ok(filepathext::simplify(&abs(dir)?.to_string_lossy()).into_owned());
     }
     Ok(parent_dir(resolved_entrypoint))
 }

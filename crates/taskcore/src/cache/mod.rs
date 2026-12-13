@@ -716,6 +716,22 @@ fn save_file(
     );
 }
 
+/// `files` as `/`-separated paths relative to `dir`, the entry names a
+/// remote cache stores, or the first absolute one outside `dir`.
+fn relative_entries<'a>(dir: &Path, files: &'a [String]) -> Result<Vec<String>, &'a str> {
+    let mut rels = Vec::with_capacity(files.len());
+    for f in files {
+        let p = Path::new(f);
+        let rel = if p.is_absolute() {
+            crate::filepathext::strip_dir(p, dir).ok_or(f.as_str())?
+        } else {
+            p.to_path_buf()
+        };
+        rels.push(rel.to_string_lossy().replace('\\', "/"));
+    }
+    Ok(rels)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn save_oci(
     repo: &str,
@@ -741,27 +757,18 @@ async fn save_oci(
         return;
     }
 
-    let mut rels = Vec::with_capacity(st.cache_files.len());
-    for f in &st.cache_files {
-        let p = Path::new(f);
-        let rel = if p.is_absolute() {
-            match p.strip_prefix(dir) {
-                Ok(r) => r.to_path_buf(),
-                Err(_) => {
-                    logger.errf(
-                        Color::Yellow,
-                        &format!(
-                            "task: WARNING: cache save {task_name:?} failed: {f:?} is outside {dir:?}\n"
-                        ),
-                    );
-                    return;
-                }
-            }
-        } else {
-            p.to_path_buf()
-        };
-        rels.push(rel.to_string_lossy().replace('\\', "/"));
-    }
+    let rels = match relative_entries(dir, &st.cache_files) {
+        Ok(rels) => rels,
+        Err(f) => {
+            logger.errf(
+                Color::Yellow,
+                &format!(
+                    "task: WARNING: cache save {task_name:?} failed: {f:?} is outside {dir:?}\n"
+                ),
+            );
+            return;
+        }
+    };
 
     let mut ann = std::collections::BTreeMap::new();
     ann.insert(oci::ANN_TASK.to_string(), task_name.to_string());
@@ -812,6 +819,36 @@ fn rename_or_copy(src: &Path, dst: &Path) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn remote_entries_are_relative_to_the_project() {
+        let dir = std::env::temp_dir().join("p");
+        let inside = dir.join("out").join("x").to_string_lossy().into_owned();
+        let files = [inside, "rel/y".to_string()];
+        assert_eq!(relative_entries(&dir, &files).unwrap(), ["out/x", "rel/y"]);
+        let outside = std::env::temp_dir()
+            .join("q")
+            .to_string_lossy()
+            .into_owned();
+        assert_eq!(
+            relative_entries(&dir, std::slice::from_ref(&outside)),
+            Err(outside.as_str())
+        );
+    }
+
+    /// A canonical `\\?\` project root holds the files the walk lists.
+    #[cfg(windows)]
+    #[test]
+    fn windows_remote_entries_accept_either_root_spelling() {
+        let files = ["D:/p/out/x".to_string(), r"\\?\D:\p\out\y".to_string()];
+        for dir in [r"\\?\D:\p", r"D:\p", "d:/p"] {
+            assert_eq!(
+                relative_entries(Path::new(dir), &files).unwrap(),
+                ["out/x", "out/y"],
+                "{dir}"
+            );
+        }
+    }
 
     /// A verified restore that cannot be marked kept is undone, not kept with
     /// a warning: its originals are back.

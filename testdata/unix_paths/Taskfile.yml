@@ -1,0 +1,31 @@
+version: '3'
+
+# Spellings Windows reads differently: on Unix `\` and `:` belong to names.
+# The test creates the files, which a Windows checkout could not hold.
+tasks:
+  golden:
+    sources:
+      - 'lit\name.txt'
+      - 'D:/rel/*.txt'
+      - 'x\y/*.txt'
+      - 'src//nested///*.rs'
+      - 'src/nested/../*.rs'
+      - 'src/**/*.rs'
+      - exclude: 'src/skip/**'
+      - exclude: 'D:/rel/b.txt'
+    generates:
+      - glob: 'out\dir/**'
+        fingerprint: 'out\dir/stamp'
+      - 'gen//*.o'
+    cmds:
+      - 'true'
+
+  parent:
+    dir: sub
+    sources:
+      - '../D:/rel/*.txt'
+      - '../x\y/../x\y/z.txt'
+      - '{{.TASKFILE_DIR}}//src/./nested/*.rs'
+      - exclude: '{{.TASKFILE_DIR}}/D:/rel/b.txt'
+    cmds:
+      - 'true'

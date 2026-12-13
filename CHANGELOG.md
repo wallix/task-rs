@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- **Windows `sources` and `generates` accept drive and network share paths,**
+  including their `\\?\` forms, and `--watch` sees their changes. Patterns
+  accept `/` and `\`, and `joinPath` now uses `\`. Drive-relative (`C:x`) and
+  device paths are rejected. Affected tasks may have new checksums and cache
+  keys on Windows. Unix checksums are unchanged.
+
 ## v4.16.0 - 2026-12-07
 
 - **Tasks can share settings with YAML merge keys.** `<<: *base` supplies

@@ -117,9 +117,9 @@ impl Glob {
 
     /// Whether the entry as written, before it is joined onto the task
     /// directory, has wildcards. An exclusion without is matched by equality
-    /// with the joined path.
+    /// with the joined path. A Windows verbatim prefix (`\\?\`) is none.
     pub fn has_wildcards(&self) -> bool {
-        self.glob.contains(['*', '?', '['])
+        crate::filepathext::past_verbatim(&self.glob).contains(['*', '?', '['])
     }
 }
 

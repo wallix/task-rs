@@ -2639,10 +2639,12 @@ fn declared_files(dir: &str, globs: &[crate::ast::Glob]) -> std::io::Result<Vec<
 fn generated_dir(pattern: &std::path::Path) -> std::path::PathBuf {
     let mut dir = std::path::PathBuf::new();
     for part in pattern.components() {
-        if part
-            .as_os_str()
-            .to_string_lossy()
-            .contains(['*', '?', '[', '{'])
+        // A Windows prefix such as `\\?\C:` holds no wildcard.
+        if !matches!(part, std::path::Component::Prefix(_))
+            && part
+                .as_os_str()
+                .to_string_lossy()
+                .contains(['*', '?', '[', '{'])
         {
             return dir;
         }

@@ -1673,8 +1673,9 @@ fn func_ge(a: JinjaValue, b: JinjaValue) -> bool {
     a >= b
 }
 
-/// Task `joinPath` (Go `filepath.Join`): joins the string arguments with `/`
-/// and cleans the result. Non-string arguments render via their display form.
+/// Task `joinPath` (Go `filepath.Join`): joins the string arguments with the
+/// platform separator and cleans the result. Non-string arguments render via
+/// their display form.
 fn func_join_path(parts: Rest<JinjaValue>) -> String {
     let segments: Vec<String> = parts.iter().map(ToString::to_string).collect();
     crate::filepathext::join_path(&segments)
@@ -2380,7 +2381,10 @@ mod tests {
             c.replace("{% if NAME == \"world\" %}yes{% else %}no{% endif %}"),
             "yes"
         );
-        assert_eq!(c.replace(r#"{{ joinPath("/a", "b") }}"#), "/a/b");
+        assert_eq!(
+            c.replace(r#"{{ joinPath("/a", "b") }}"#),
+            if cfg!(windows) { r"\a\b" } else { "/a/b" }
+        );
         assert_eq!(c.replace("{% for i in [1, 2] %}{{ i }}{% endfor %}"), "12");
         assert!(!c.is_err());
     }
@@ -2516,12 +2520,31 @@ mod tests {
         assert_eq!(neither.replace(tmpl), "c");
     }
 
+    /// `joinPath` writes the platform separator, as Go's `filepath.Join`.
     #[test]
     fn join_path_cleans() {
-        let mut c = cache_with(&[("DIR", "/opt/wab")]);
-        assert_eq!(c.replace(r#"{{ joinPath .DIR "bin" }}"#), "/opt/wab/bin");
-        assert_eq!(c.replace(r#"{{ joinPath .DIR "../lib/x" }}"#), "/opt/lib/x");
-        assert!(!c.is_err());
+        let (dir, bin, lib) = if cfg!(windows) {
+            (r"C:\opt\wab", r"C:\opt\wab\bin", r"C:\opt\lib\x")
+        } else {
+            ("/opt/wab", "/opt/wab/bin", "/opt/lib/x")
+        };
+        for dialect in [Dialect::Go, Dialect::Jinja] {
+            let mut c = cache_with(&[("DIR", dir)]);
+            c.set_dialect(dialect);
+            let (join_bin, join_lib) = match dialect {
+                Dialect::Go => (
+                    r#"{{ joinPath .DIR "bin" }}"#,
+                    r#"{{ joinPath .DIR "../lib/x" }}"#,
+                ),
+                Dialect::Jinja => (
+                    r#"{{ joinPath(DIR, "bin") }}"#,
+                    r#"{{ joinPath(DIR, "../lib/x") }}"#,
+                ),
+            };
+            assert_eq!(c.replace(join_bin), bin, "{dialect:?}");
+            assert_eq!(c.replace(join_lib), lib, "{dialect:?}");
+            assert!(!c.is_err());
+        }
     }
 
     #[test]

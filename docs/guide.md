@@ -851,6 +851,12 @@ tasks:
 compare the checksum of the source files to determine if it's necessary to run
 the task. If not, it will just print a message like `Task "js" is up to date`.
 
+On Windows, `sources` and `generates` accept `/` and `\` as separators.
+Patterns can start with a drive root (`D:\`) or a network share
+(`\\server\share`). A trailing separator matches directories only. Task
+rejects drive-relative (`C:x`) and device (`\\.\x`) paths. On Unix, `\` is
+part of the name.
+
 `exclude:` can also be used to exclude files from fingerprinting. Sources are
 evaluated in order, so `exclude:` must come after the positive glob it is
 negating.

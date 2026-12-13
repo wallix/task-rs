@@ -507,6 +507,10 @@ fn expand_patterns(
     let mut pruners = Vec::new();
     let mut exclusions = Vec::new();
     for p in patterns.iter().filter(|p| p.negate) {
+        if let Err(e) = check_root(&p.path) {
+            scan.fail(&p.path, e);
+            continue;
+        }
         let pruner = Pruner::new(&p.path).filter(|_| pruning());
         exclusions.push(Exclusion::new(&p.path, p.literal, true, pruner.is_some()));
         pruners.extend(pruner);
@@ -841,13 +845,12 @@ fn join_pattern(dir: &str, pattern: &str) -> String {
 }
 
 /// Joins a `fingerprint` path onto `dir`: a path, not a pattern, so a
-/// trailing `/` is dropped rather than kept.
+/// trailing `/` is dropped rather than kept, but for a root's own.
 fn join_path(dir: &str, path: &str) -> String {
-    let joined = filepathext::smart_join(dir, path)
-        .to_string_lossy()
-        .into_owned();
+    let joined = filepathext::join_glob(dir, path);
     match joined.trim_end_matches('/') {
         "" => joined,
+        volume if filepathext::volume(volume, WINDOWS) == Some(volume) => format!("{volume}/"),
         trimmed => trimmed.to_string(),
     }
 }
@@ -902,9 +905,8 @@ fn expand(pattern: &str, pruners: &[Pruner], opts: Options, scan: &mut Scan) -> 
 /// inside it is listed by [`Walker::pruned_link`].
 #[derive(Clone)]
 struct Pruner {
-    /// Pattern segments before the trailing `**`, including the walk's root
-    /// marker (`""` for absolute patterns and `"."` for relative ones),
-    /// without empty segments.
+    /// Pattern segments before the trailing `**`. Keep the walk root
+    /// ([`root_marker`] or `.`) and discard subsequent empty segments.
     prefix: Vec<String>,
 }
 
@@ -942,8 +944,7 @@ impl Pruner {
     /// Reports whether `dir` (a path built by [`Walker::walk`]) matches the
     /// prefix.
     fn covers(&self, dir: &str) -> bool {
-        let path: Vec<&str> = dir.split('/').collect();
-        match_segments(&self.prefix, &path, true)
+        match_segments(&self.prefix, &path_segments(dir), true)
     }
 }
 
@@ -962,10 +963,15 @@ fn normalized(path: &str) -> Vec<&str> {
 /// pattern: the walk lists a relative pattern's matches under `./`. Empty
 /// segments are dropped past the root marker.
 fn path_segments(path: &str) -> Vec<&str> {
-    let mut segments: Vec<&str> = path.split('/').collect();
-    if !matches!(segments.first(), Some(&"" | &".")) {
-        segments.insert(0, ".");
-    }
+    let segments = if root_marker(path, WINDOWS).is_some() {
+        rooted_segments(path)
+    } else {
+        let mut segments: Vec<&str> = path.split('/').collect();
+        if segments.first() != Some(&".") {
+            segments.insert(0, ".");
+        }
+        segments
+    };
     segments
         .into_iter()
         .enumerate()
@@ -974,14 +980,65 @@ fn path_segments(path: &str) -> Vec<&str> {
         .collect()
 }
 
-/// Splits a pattern into segments with its walk root: `""` for absolute
-/// patterns and `"."` for relative patterns.
+/// The first segment is the [`root_marker`] or `.` for relative patterns.
 fn rooted_segments(pattern: &str) -> Vec<&str> {
-    let mut segments: Vec<&str> = pattern.split('/').collect();
-    if segments.first() != Some(&"") {
-        segments.insert(0, ".");
-    }
+    rooted_segments_with(pattern, WINDOWS)
+}
+
+fn rooted_segments_with(pattern: &str, windows: bool) -> Vec<&str> {
+    let (root, rest) = split_root(pattern, windows);
+    let mut segments = vec![root.unwrap_or(".")];
+    segments.extend(rest);
     segments
+}
+
+/// `path`'s [`root_marker`] and the segments below it.
+fn split_root(path: &str, windows: bool) -> (Option<&str>, Vec<&str>) {
+    let Some(root) = root_marker(path, windows) else {
+        return (None, path.split('/').collect());
+    };
+    let rest = path
+        .get(root.len()..)
+        .and_then(|rest| rest.strip_prefix('/'))
+        .map_or_else(Vec::new, |rest| rest.split('/').collect());
+    (Some(root), rest)
+}
+
+const WINDOWS: bool = cfg!(windows);
+
+/// The first segment must round-trip when joined with `/`. Use `""` for
+/// `/` and the empty path, `C:` for `C:/x`, and `//server/share` for a
+/// UNC root ([`filepathext::volume`]). Only Windows recognizes drives and
+/// shares. Relative paths have no root marker.
+fn root_marker(path: &str, windows: bool) -> Option<&str> {
+    if let Some(volume) = filepathext::volume(path, windows)
+        && (volume.len() > 2 || path.as_bytes().get(2) == Some(&b'/'))
+    {
+        return Some(volume);
+    }
+    (path.is_empty() || path.starts_with('/')).then_some("")
+}
+
+/// The directory a walk of `path` starts from, and the segments below it.
+/// Fails for a Windows path the walk cannot root ([`check_root`]).
+fn walk_root(path: &str) -> std::io::Result<(String, Vec<&str>)> {
+    check_root(path)?;
+    Ok(match split_root(path, WINDOWS) {
+        (None, rest) => (".".to_string(), rest),
+        (Some(root), rest) => (format!("{root}/"), rest),
+    })
+}
+
+/// Rejects a drive-relative, device or malformed share path on Windows
+/// ([`filepathext::unsupported`]) rather than walk it from elsewhere.
+fn check_root(path: &str) -> std::io::Result<()> {
+    match filepathext::unsupported(path) {
+        None => Ok(()),
+        Some(e) => Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            e.to_string(),
+        )),
+    }
 }
 
 /// Matches pattern segments against a whole path, with the same rules as the
@@ -1117,13 +1174,14 @@ fn expand_fields(
     opts: Options,
     scan: &mut Scan,
 ) -> Vec<(String, Option<Ty>)> {
-    let segments: Vec<&str> = pattern.split('/').collect();
-    // An absolute path begins with an empty first segment; expansion starts
-    // from the filesystem root. A relative path starts from ".".
-    let (root, rest) = match segments.split_first() {
-        Some((&"", rest)) => ("/".to_string(), rest),
-        _ => (".".to_string(), segments.as_slice()),
+    let (root, rest) = match walk_root(pattern) {
+        Ok(found) => found,
+        Err(e) => {
+            scan.fail(pattern, e);
+            return Vec::new();
+        }
     };
+    let rest = rest.as_slice();
     let mut walker = Walker {
         pruners,
         opts,
@@ -1606,14 +1664,10 @@ impl Walker<'_> {
 /// the root as a walk does: `Ok(None)` when the lookup just ends its branch
 /// ([`ends_branch`]).
 fn lookup_by_handles(path: &str) -> std::io::Result<Option<Ty>> {
-    let parts: Vec<&str> = path.split('/').collect();
-    let (root, rest) = match parts.split_first() {
-        Some((&"", rest)) => ("/", rest),
-        _ => (".", parts.as_slice()),
-    };
-    let names: Vec<&str> = rest.iter().copied().filter(|p| !p.is_empty()).collect();
+    let (root, rest) = walk_root(path)?;
+    let names: Vec<&str> = rest.into_iter().filter(|p| !p.is_empty()).collect();
     let found = (|| {
-        let mut dir = handle::Handle::root(root)?;
+        let mut dir = handle::Handle::root(&root)?;
         let Some((last, parents)) = names.split_last() else {
             return Ok(Ty::Dir);
         };
@@ -1925,9 +1979,10 @@ fn trailing_slash(rest: &[&str]) -> bool {
 }
 
 /// Joins a base directory with a single path segment.
+/// Walk roots (`/`, `C:/`, `//server/share/`) already end in `/`.
 fn join_seg(base: &str, seg: &str) -> String {
-    if base == "/" {
-        format!("/{seg}")
+    if base.ends_with('/') {
+        format!("{base}{seg}")
     } else {
         format!("{base}/{seg}")
     }
@@ -3790,5 +3845,162 @@ mod tests {
         );
         assert_eq!(tree, shell);
         assert!(with < without / 4, "{with} listings vs {without}");
+    }
+
+    /// Splitting and rejoining a pattern must preserve its root and separators.
+    #[test]
+    fn roots_of_absolute_patterns() {
+        assert_eq!(root_marker("/a/b", false), Some(""));
+        assert_eq!(root_marker("", false), Some(""));
+        assert_eq!(root_marker("a/b", false), None);
+        assert_eq!(root_marker("D:/a", false), None);
+        assert_eq!(root_marker("//server/share/a", false), Some(""));
+
+        assert_eq!(root_marker("D:/a/b", true), Some("D:"));
+        assert_eq!(root_marker("D:/", true), Some("D:"));
+        assert_eq!(root_marker("D:a", true), None);
+        assert_eq!(
+            root_marker("//server/share/a", true),
+            Some("//server/share")
+        );
+        assert_eq!(root_marker("//server/share", true), Some("//server/share"));
+        // Rooted, never relative: the walk rejects it ([`check_root`]).
+        assert_eq!(root_marker("//server", true), Some(""));
+        assert_eq!(root_marker("//server//share/x", true), Some(""));
+        assert_eq!(root_marker("/a", true), Some(""));
+        assert_eq!(root_marker("./a", true), None);
+
+        assert_eq!(rooted_segments_with("/a/b", false), ["", "a", "b"]);
+        assert_eq!(rooted_segments_with("/", false), ["", ""]);
+        assert_eq!(rooted_segments_with("", false), [""]);
+        assert_eq!(rooted_segments_with("./a", false), [".", ".", "a"]);
+        assert_eq!(rooted_segments_with("a/b/", false), [".", "a", "b", ""]);
+        assert_eq!(
+            rooted_segments_with("D:/a/_temp/Taskfile.yml", false),
+            [".", "D:", "a", "_temp", "Taskfile.yml"]
+        );
+        assert_eq!(
+            rooted_segments_with("D:/a/_temp/Taskfile.yml", true),
+            ["D:", "a", "_temp", "Taskfile.yml"]
+        );
+        assert_eq!(
+            rooted_segments_with("//server/share/**/*.rs", true),
+            ["//server/share", "**", "*.rs"]
+        );
+        assert_eq!(
+            rooted_segments_with("//server/share", true),
+            ["//server/share"]
+        );
+        for p in ["D:/a/b", "//server/share/x/", "/a//b", "rel/x"] {
+            let segments = rooted_segments_with(p, true);
+            let rejoined = segments.join("/");
+            assert_eq!(rejoined.strip_prefix("./").unwrap_or(&rejoined), p);
+        }
+    }
+
+    /// Drive and verbatim paths must yield the same relative checksum keys,
+    /// exclusions, fingerprints and cache entries.
+    #[cfg(windows)]
+    #[test]
+    fn windows_task_directories_root_their_sources() {
+        let dir = tmp();
+        for f in [
+            "Taskfile.yml",
+            "src/a.rs",
+            "src/b.rs",
+            "build/version.txt",
+            "build/x.o",
+            "out/stamp",
+            "out/y.bin",
+        ] {
+            write_file(&dir, f, "x");
+        }
+        // Canonicalization can expand a short name such as `RUNNER~1`.
+        // Derive every spelling from the canonical path.
+        let verbatim = std::fs::canonicalize(&dir)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        assert!(verbatim.starts_with(r"\\?\"), "{verbatim}");
+        let plain = filepathext::simplify(&verbatim).into_owned();
+        // Only the drive letter is case-folded in matching keys; other
+        // components keep their spelling.
+        let lower = format!("{}{}", plain[..1].to_ascii_lowercase(), &plain[1..]);
+        let root = filepathext::to_slash(&plain).into_owned();
+        let want =
+            |rels: &[&str]| -> Vec<String> { rels.iter().map(|r| format!("{root}/{r}")).collect() };
+        let named = format!(r"{verbatim}\build\version.txt");
+        for d in [&plain, &verbatim, &lower] {
+            let list = [
+                g("Taskfile.yml"),
+                g(r"src\*.rs"),
+                g_neg("src/b.rs"),
+                g(&named),
+                g("build/*.o"),
+                g_neg("build/**"),
+            ];
+            let found = globs(d, &list).unwrap();
+            assert_eq!(
+                found,
+                want(&["Taskfile.yml", "build/version.txt", "src/a.rs"]),
+                "{d}"
+            );
+            let entries = crate::fingerprint::checksum::entries(d, &found);
+            let keys: Vec<&str> = entries.iter().map(|e| e.key.as_str()).collect();
+            assert_eq!(
+                keys,
+                ["Taskfile.yml", "build/version.txt", "src/a.rs"],
+                "{d}"
+            );
+
+            // Exclusions without wildcards name a file in any spelling.
+            let list = [
+                g("build/version.txt"),
+                g_neg(&named),
+                g("src/*.rs"),
+                g_neg(&format!(r"{lower}\src\a.rs")),
+            ];
+            assert_eq!(globs(d, &list).unwrap(), want(&["src/b.rs"]), "{d}");
+
+            let up = format!(r"{}\..{}\src\a.rs", &plain[..2], &plain[2..]);
+            assert_eq!(globs(d, &[g(&up)]).unwrap(), want(&["src/a.rs"]), "{d}");
+
+            let generated = [g_fp("out/**", r"out\stamp")];
+            assert_eq!(globs(d, &generated).unwrap(), want(&["out/stamp"]), "{d}");
+            assert_eq!(
+                cache_globs(d, &generated).unwrap(),
+                want(&["out/stamp", "out/y.bin"]),
+                "{d}"
+            );
+            let matcher = CacheMatcher::new(d, &[g("out/**"), g_neg(r"out\y.bin")]);
+            for r in [&plain, &verbatim, &lower] {
+                assert!(matcher.matches(r, "out/stamp"), "{d} {r}");
+                assert!(!matcher.matches(r, "out/y.bin"), "{d} {r}");
+            }
+        }
+    }
+
+    /// The walk fails on a Windows path it cannot root rather than walk it
+    /// from elsewhere, and a fingerprint at a root keeps its root.
+    #[cfg(windows)]
+    #[test]
+    fn windows_paths_the_walk_cannot_root() {
+        let dir = tmp();
+        write_file(&dir, "a.txt", "a");
+        for p in [
+            "C:foo",
+            r"\\.\pipe\x",
+            r"\\?\Volume{00000000-0000-0000-0000-000000000000}\x",
+            "//server//share/x",
+            r"\\server",
+        ] {
+            for list in [vec![g(p)], vec![g("*"), g_neg(p)], vec![g_fp("*", p)]] {
+                let e = globs(&dir, &list).unwrap_err();
+                assert_eq!(e.kind(), std::io::ErrorKind::InvalidInput, "{p}: {e}");
+            }
+        }
+        assert_eq!(join_path(&dir, r"C:\"), "C:/");
+        assert_eq!(join_path(&dir, r"\\server\share\"), "//server/share/");
+        assert_eq!(join_path(&dir, r"c:\x\"), "C:/x");
     }
 }

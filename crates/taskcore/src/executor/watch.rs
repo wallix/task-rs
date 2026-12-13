@@ -33,6 +33,12 @@ pub fn should_ignore(path: &str) -> bool {
         .any(|p| path.contains(&format!("{p}/")) || path.ends_with(p))
 }
 
+/// `path`, from the watcher, spelled as the glob walk spells sources: on
+/// Windows the watcher joins a file name onto its directory with `\`.
+fn event_key(path: &Path) -> String {
+    crate::filepathext::to_slash(&path.to_string_lossy()).into_owned()
+}
+
 impl Executor {
     /// Watches the given tasks, re-running them when their sources change until
     /// the process is interrupted. Ports Go `watchTasks`.
@@ -156,7 +162,7 @@ impl Executor {
             let Ok(event) = res else { continue };
             let is_remove = matches!(event.kind, EventKind::Remove(_));
             for path in &event.paths {
-                let p = path.to_string_lossy().into_owned();
+                let p = event_key(path);
                 if should_ignore(&p) {
                     continue;
                 }
@@ -178,10 +184,7 @@ impl Executor {
     ) -> Result<(), ExecutorError> {
         let files = self.collect_sources(calls).await?;
         for f in files {
-            let dir = Path::new(&f)
-                .parent()
-                .map(|p| p.to_string_lossy().into_owned())
-                .unwrap_or_default();
+            let dir = Path::new(&f).parent().map(event_key).unwrap_or_default();
             if dir.is_empty() || watched.contains(&dir) || should_ignore(&dir) {
                 continue;
             }
@@ -275,6 +278,17 @@ impl Executor {
 #[cfg(test)]
 mod tests {
     use super::should_ignore;
+
+    /// A modification event names the file as the walk listed it.
+    #[cfg(windows)]
+    #[test]
+    fn windows_events_match_sources() {
+        let key = super::event_key(std::path::Path::new(r"D:/p/src\a.rs"));
+        assert_eq!(key, "D:/p/src/a.rs");
+        assert!(should_ignore(&super::event_key(std::path::Path::new(
+            r"D:\p\.git\HEAD"
+        ))));
+    }
 
     #[test]
     fn ignores_dot_dirs() {

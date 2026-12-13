@@ -337,7 +337,7 @@ first as a Jinja filter — a Go pipe becomes the sprig-ordered call instead, se
 
 | Function | Description |
 | --- | --- |
-| `joinPath(a, b, …)` | Join and clean path segments |
+| `joinPath(a, b, …)` | Join and clean path segments using `\` on Windows and `/` elsewhere |
 | `base(path)` | The final path element |
 | `dir(path)` | The parent directory |
 | `ext(path)` | The file extension (including the dot) |
