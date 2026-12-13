@@ -216,7 +216,7 @@ impl Executor {
         };
         let env = reader::dotenv(&vars, tf, &dir)?;
         for (k, v) in env.all() {
-            if tf.env.get(k).is_none() {
+            if !tf.env.has_env(k) {
                 tf.env.set(k.clone(), v.clone());
             }
         }

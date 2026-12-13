@@ -709,7 +709,7 @@ async fn compile_run(
                 message: e.to_string(),
             })?;
         for (key, value) in parse_dotenv(&contents) {
-            if dotenv_envs.get(&key).is_none() {
+            if !dotenv_envs.has_env(&key) {
                 dotenv_envs.set(
                     key,
                     Var {
@@ -724,15 +724,15 @@ async fn compile_run(
     // Build the task env: taskfile env, then dotenv, then the task's own env.
     let mut env_vars = Vars::new();
     if let Some(replaced) = cache.field("env").replace_vars(ctx.taskfile_env) {
-        env_vars.merge(&replaced, None);
+        env_vars.merge_env(&replaced);
     }
     if let Some(replaced) = cache.field("dotenv").replace_vars(&dotenv_envs) {
-        env_vars.merge(&replaced, None);
+        env_vars.merge_env(&replaced);
     }
     if let Some(orig_env) = &orig_task.env
         && let Some(replaced) = cache.field("env").replace_vars(orig_env)
     {
-        env_vars.merge(&replaced, None);
+        env_vars.merge_env(&replaced);
     }
 
     // Resolve dynamic env vars now if requested; not a command that reads

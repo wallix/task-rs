@@ -42,7 +42,7 @@ pub fn dotenv(vars: &ast::Vars, tf: &ast::Taskfile, dir: &str) -> Result<ast::Va
         })?;
 
         for (key, value) in envs {
-            if env.get(&key).is_none() {
+            if !env.has_env(&key) {
                 env.set(
                     key,
                     ast::Var {

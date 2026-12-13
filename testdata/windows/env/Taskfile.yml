@@ -1,0 +1,19 @@
+version: '3'
+
+env:
+  FOO: global
+
+tasks:
+  # The first file's `Foo` replaces the global `FOO`; the second's `FOO` loses.
+  dotenv:
+    dotenv: [first.env, second.env]
+    cmds:
+      - echo "Foo=$Foo FOO=$FOO"
+
+  # The task's `FOO` replaces the dotenv `Foo`.
+  task:
+    dotenv: [first.env, second.env]
+    env:
+      FOO: task
+    cmds:
+      - echo "Foo=$Foo FOO=$FOO"

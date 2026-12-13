@@ -6,6 +6,7 @@
 //! enabled by default so a failing command aborts the string.
 
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::thread::JoinHandle;
@@ -79,8 +80,9 @@ pub struct RunCommandOptions {
     /// Working directory for the shell. Created lazily by commands if missing,
     /// so a not-yet-existing path is accepted and used as-is.
     pub dir: Option<PathBuf>,
-    /// Environment for the shell. When empty, the process environment is
-    /// inherited; otherwise exactly these variables are exported.
+    /// An empty list inherits the process environment. An explicit list
+    /// replaces it. On Windows, `shell_env` folds duplicate names and
+    /// derives missing `HOME` and `TMPDIR` values.
     pub env: Vec<(String, String)>,
     /// POSIX `set` options to enable, as either single letters (`e`) or long
     /// names (`pipefail`). `errexit` is always enabled in addition to these.
@@ -258,7 +260,7 @@ async fn run_shell(opts: RunCommandOptions) -> Result<(), Error> {
         .build()
         .await?;
 
-    for (name, value) in opts.env {
+    for (name, value) in shell_env(opts.env, cfg!(windows)) {
         let mut var = ShellVariable::new(value);
         var.export();
         shell.set_env_global(&name, var)?;
@@ -290,6 +292,69 @@ async fn run_shell(opts: RunCommandOptions) -> Result<(), Error> {
         Err(err) => Err(Error::Shell(err)),
     };
     finish_with(stdout_drain, stderr_drain, run_result)
+}
+
+/// An explicit environment bypasses brush's Windows import. Command lookup
+/// reads `PATH`, even when the process calls it `Path`. Keep the last value
+/// for each case-insensitive name before deriving missing `HOME` and `TMPDIR`.
+fn shell_env(env: Vec<(String, String)>, windows: bool) -> Vec<(String, String)> {
+    /// The names `brush` capitalizes on Windows.
+    const WELL_KNOWN: [&str; 8] = [
+        "PATH",
+        "HOME",
+        "USERPROFILE",
+        "HOMEDRIVE",
+        "HOMEPATH",
+        "TEMP",
+        "TMP",
+        "TMPDIR",
+    ];
+    if !windows {
+        return env;
+    }
+    let mut out: Vec<(String, String)> = Vec::with_capacity(env.len());
+    let mut index: HashMap<String, usize> = HashMap::with_capacity(env.len());
+    for (name, value) in env {
+        let name = WELL_KNOWN
+            .iter()
+            .find(|w| w.eq_ignore_ascii_case(&name))
+            .map_or(name, |w| (*w).to_string());
+        match index.entry(crate::filepathext::upper_case(&name)) {
+            Entry::Occupied(i) => {
+                if let Some(slot) = out.get_mut(*i.get()) {
+                    *slot = (name, value);
+                }
+            }
+            Entry::Vacant(slot) => {
+                slot.insert(out.len());
+                out.push((name, value));
+            }
+        }
+    }
+    let get = |out: &[(String, String)], key: &str| {
+        index
+            .get(key)
+            .and_then(|&i| out.get(i))
+            .map(|(_, v)| v.clone())
+    };
+    if !index.contains_key("HOME") {
+        let home = get(&out, "USERPROFILE").or_else(|| {
+            Some(format!(
+                "{}{}",
+                get(&out, "HOMEDRIVE")?,
+                get(&out, "HOMEPATH")?
+            ))
+        });
+        if let Some(home) = home {
+            out.push(("HOME".to_string(), home));
+        }
+    }
+    if !index.contains_key("TMPDIR")
+        && let Some(tmp) = get(&out, "TEMP").or_else(|| get(&out, "TMP"))
+    {
+        out.push(("TMPDIR".to_string(), tmp));
+    }
+    out
 }
 
 /// Expands shell symbols in a literal string: a leading `~` becomes the home
@@ -678,6 +743,91 @@ mod tests {
         unsafe {
             std::env::remove_var("EXECEXT_LIT_A");
         }
+    }
+
+    fn pairs(list: &[(&str, &str)]) -> Vec<(String, String)> {
+        list.iter()
+            .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn shell_env_is_unchanged_outside_windows() {
+        let env = pairs(&[("Path", "a"), ("PATH", "b"), ("USERPROFILE", "u")]);
+        assert_eq!(shell_env(env.clone(), false), env);
+    }
+
+    #[test]
+    fn shell_env_folds_windows_names() {
+        let env = pairs(&[
+            ("Path", r"C:\cargo\bin"),
+            ("Foo", "1"),
+            ("TEMP", r"C:\tmp"),
+            ("USERPROFILE", r"C:\Users\me"),
+            ("FOO", "2"),
+        ]);
+        assert_eq!(
+            shell_env(env, true),
+            pairs(&[
+                ("PATH", r"C:\cargo\bin"),
+                ("FOO", "2"),
+                ("TEMP", r"C:\tmp"),
+                ("USERPROFILE", r"C:\Users\me"),
+                ("HOME", r"C:\Users\me"),
+                ("TMPDIR", r"C:\tmp"),
+            ])
+        );
+        // Default precedence puts the task's `PATH` after the inherited `Path`.
+        let env = pairs(&[("Path", "inherited"), ("PATH", "task"), ("home", "h")]);
+        assert_eq!(
+            shell_env(env, true),
+            pairs(&[("PATH", "task"), ("HOME", "h")])
+        );
+        // HOME falls back to HOMEDRIVE and HOMEPATH, TMPDIR to TMP.
+        let env = pairs(&[("HomeDrive", "C:"), ("HomePath", r"\me"), ("tmp", "t")]);
+        assert_eq!(
+            shell_env(env, true),
+            pairs(&[
+                ("HOMEDRIVE", "C:"),
+                ("HOMEPATH", r"\me"),
+                ("TMP", "t"),
+                ("HOME", r"C:\me"),
+                ("TMPDIR", "t"),
+            ])
+        );
+        // Neither USERPROFILE nor TEMP is set.
+        let env = pairs(&[("HOMEDRIVE", "C:"), ("X", "1")]);
+        assert_eq!(shell_env(env.clone(), true), env);
+    }
+
+    /// Explicit values win, empty ones included, and a fallback takes the
+    /// first source set.
+    #[test]
+    fn shell_env_derives_only_missing_windows_names() {
+        let env = pairs(&[("HOME", ""), ("TMPDIR", ""), ("TEMP", "t")]);
+        assert_eq!(shell_env(env.clone(), true), env);
+        let env = pairs(&[
+            ("HOMEPATH", r"\h"),
+            ("HOMEDRIVE", "D:"),
+            ("USERPROFILE", "u"),
+            ("TMP", "tmp"),
+            ("TEMP", "temp"),
+        ]);
+        let out = shell_env(env, true);
+        assert_eq!(
+            out.get(5..),
+            Some(pairs(&[("HOME", "u"), ("TMPDIR", "temp")]).as_slice())
+        );
+    }
+
+    /// Windows compares names one UTF-16 unit at a time: `ß` is not `SS`.
+    #[test]
+    fn shell_env_folds_names_ordinally() {
+        let env = pairs(&[("Straße", "1"), ("STRASSE", "2"), ("straße", "3")]);
+        assert_eq!(
+            shell_env(env, true),
+            pairs(&[("straße", "3"), ("STRASSE", "2")])
+        );
     }
 
     #[test]

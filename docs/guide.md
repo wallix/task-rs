@@ -143,6 +143,16 @@ variables, as you can see in the [Variables](#variables) section.
 
 :::
 
+On Windows, Task merges environment names without regard to case, across
+`env:` and dotenv layers, when starting the shell. By default, a task's `PATH`
+overrides an inherited `Path`. Set `TASK_X_ENV_PRECEDENCE=0` to keep the
+inherited value. Shell variable references remain case-sensitive. Use `$PATH`
+even if PowerShell supplied `Path`.
+
+If `HOME` is unset, Task uses `USERPROFILE` or, failing that, `HOMEDRIVE`
+followed by `HOMEPATH`. If `TMPDIR` is unset, Task uses `TEMP` or `TMP`,
+in that order.
+
 ### .env files
 
 You can also ask Task to include `.env` like files by using the `dotenv:`

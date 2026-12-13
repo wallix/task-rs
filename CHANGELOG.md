@@ -7,6 +7,11 @@
   accept `/` and `\`, and `joinPath` now uses `\`. Drive-relative (`C:x`) and
   device paths are rejected. Affected tasks may have new checksums and cache
   keys on Windows. Unix checksums are unchanged.
+- **Windows tasks find tools on PowerShell's `Path`.** Tasks with `env:`,
+  dynamic variables and preconditions can now find tools such as `cargo`.
+  Task merges environment names case-insensitively before starting the shell.
+  A task's `PATH` overrides an inherited `Path` by default. Shell variable
+  references remain case-sensitive.
 
 ## v4.16.0 - 2026-12-07
 

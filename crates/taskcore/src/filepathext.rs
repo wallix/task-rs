@@ -376,6 +376,11 @@ pub(crate) fn eq_ignore_case(a: &str, b: &str) -> bool {
     a.chars().map(upper_unit).eq(b.chars().map(upper_unit))
 }
 
+/// `name` in the upper case [`eq_ignore_case`] compares.
+pub(crate) fn upper_case(name: &str) -> String {
+    name.chars().map(upper_unit).collect()
+}
+
 fn upper_unit(c: char) -> char {
     if u32::from(c) > 0xFFFF {
         return c;
@@ -884,6 +889,7 @@ mod tests {
         assert!(eq_ignore_case("Path", "PATH"));
         assert!(eq_ignore_case("é", "É"));
         assert!(!eq_ignore_case("Straße", "STRASSE"));
+        assert_eq!(upper_case("Straße"), "STRAßE");
     }
 
     #[test]

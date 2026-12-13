@@ -1,0 +1,23 @@
+version: '3'
+
+env:
+  FROM_TASKFILE: '1'
+
+tasks:
+  default:
+    vars:
+      PROBED:
+        sh: task-path-probe --version
+    preconditions:
+      - task-path-probe --version
+    cmds:
+      - task-path-probe --version
+      - echo "probed {{.PROBED}}"
+
+  # The probe is only on the task's own PATH, not on the inherited `Path`.
+  own-path:
+    env:
+      PATH: '{{.PROBE_DIR}}'
+    cmds:
+      - task-path-probe --version
+      - echo "probed own"

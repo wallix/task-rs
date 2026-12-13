@@ -127,6 +127,38 @@ impl Vars {
         }
     }
 
+    /// Whether `name` is set as an environment variable: on Windows, under
+    /// any case of the name ([`crate::filepathext::eq_ignore_case`]).
+    pub fn has_env(&self, name: &str) -> bool {
+        self.has_env_with(name, cfg!(windows))
+    }
+
+    fn has_env_with(&self, name: &str, windows: bool) -> bool {
+        if !windows {
+            return self.om.contains_key(name);
+        }
+        self.om
+            .keys()
+            .any(|k| crate::filepathext::eq_ignore_case(k, name))
+    }
+
+    /// [`Self::merge`] for environment layers. On Windows a name drops any
+    /// other case of it first, so the later layer wins: an inherited `Path`
+    /// cannot outlive a task's `PATH`.
+    pub fn merge_env(&mut self, other: &Vars) {
+        self.merge_env_with(other, cfg!(windows));
+    }
+
+    fn merge_env_with(&mut self, other: &Vars, windows: bool) {
+        if windows {
+            for key in other.om.keys() {
+                self.om
+                    .retain(|k, _| k == key || !crate::filepathext::eq_ignore_case(k, key));
+            }
+        }
+        self.merge(other, None);
+    }
+
     /// Merges `other` into `self` but keeps `other`'s entries first in order.
     pub fn reverse_merge(&mut self, other: &Vars, include: Option<&Include>) {
         let mut new_om: IndexMap<String, Var> = IndexMap::new();
@@ -191,6 +223,48 @@ mod tests {
         let m = vars.to_cache_map();
         assert!(m.contains_key("A"));
         assert!(!m.contains_key("B"));
+    }
+
+    fn layer(pairs: &[(&str, &str)]) -> Vars {
+        Vars::from_elements(pairs.iter().map(|(k, v)| VarElement {
+            key: (*k).to_string(),
+            value: Var {
+                value: Some(Value::String((*v).to_string())),
+                ..Default::default()
+            },
+        }))
+    }
+
+    fn values(vars: &Vars) -> Vec<(String, Value)> {
+        vars.to_cache_map().into_iter().collect()
+    }
+
+    /// Global `PATH`, dotenv `Path`, task `PATH`: the task's value is the
+    /// only one left on Windows, whatever the order of the names.
+    #[test]
+    fn env_layers_merge_windows_names() {
+        let mut env = layer(&[("PATH", "global"), ("A", "1")]);
+        env.merge_env_with(&layer(&[("Path", "file")]), true);
+        env.merge_env_with(&layer(&[("PATH", "task")]), true);
+        let s = |v: &str| Value::String(v.to_string());
+        assert_eq!(
+            values(&env),
+            [("A".to_string(), s("1")), ("PATH".to_string(), s("task"))]
+        );
+        assert!(env.has_env_with("Path", true));
+        assert!(!env.has_env_with("Path", false));
+
+        // Other platforms keep every spelling, in place.
+        let mut env = layer(&[("PATH", "global")]);
+        env.merge_env_with(&layer(&[("Path", "file")]), false);
+        env.merge_env_with(&layer(&[("PATH", "task")]), false);
+        assert_eq!(
+            values(&env),
+            [
+                ("PATH".to_string(), s("task")),
+                ("Path".to_string(), s("file"))
+            ]
+        );
     }
 
     #[test]
