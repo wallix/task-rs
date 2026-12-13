@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## v4.16.1 - 2026-12-13
+
 - **Windows `sources` and `generates` accept drive and network share paths,**
   including their `\\?\` forms, and `--watch` sees their changes. Patterns
   accept `/` and `\`, and `joinPath` now uses `\`. Drive-relative (`C:x`) and
