@@ -4,8 +4,9 @@ name: Quality
 # (release gate) so a release build is gated on the exact same checks as ordinary CI,
 # rather than relying on a separate ci.yml run happening to have passed for that commit.
 #
-# All checks use build.sh's pinned task-build devcontainer image, with rustc,
-# clippy, rustfmt and cargo-audit pinned by the Nix flake lock, not the runner.
+# Linux checks use build.sh's task-build image. The Nix flake pins rustc,
+# clippy, rustfmt and cargo-audit. Windows tests run natively with the
+# toolchain pinned in rust-toolchain.toml.
 #
 # One matrix entry per check runs them in parallel; add an entry for a new check.
 # Each entry builds the image: a cold build realizes the whole Nix closure;
@@ -99,3 +100,26 @@ jobs:
             -v "$PWD":/work -w /work \
             task-build \
             ${{ matrix.cmd }}
+
+  # Use the same runner image as the Windows release builds.
+  windows:
+    name: windows
+    runs-on: windows-2025
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Unit tests
+        run: >-
+          cargo test -p taskcore --lib --locked --
+          filepathext:: execext::tests::shell_env ast::vars::tests::env_layers
+          fingerprint::glob::tests::roots_of fingerprint::glob::tests::windows_
+          templater::tests::join_path templater::tests::jinja_mode
+          executor::watch::tests cache::tests::remote_entries
+          cache::tests::windows_ cache::archive::tests::windows_
+
+      - name: Black-box tests
+        run: cargo test -p task --test windows --locked

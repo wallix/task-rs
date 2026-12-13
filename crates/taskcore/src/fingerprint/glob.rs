@@ -3357,6 +3357,7 @@ mod tests {
                 }
             }
         }
+        #[cfg_attr(not(unix), allow(unused_mut))]
         let mut locked = Vec::new();
         #[cfg(unix)]
         {
@@ -3495,7 +3496,7 @@ mod tests {
         let mut rng = Rng(0x5eed_cafe);
         let (mut pruned, mut retained, mut excluding, mut folded, mut checked) = (0, 0, 0, 0, 0);
         for _ in 0..45 {
-            let (dir, locked) = random_tree(&mut rng);
+            let (dir, _locked) = random_tree(&mut rng);
             let mut paths: BTreeSet<String> = BTreeSet::new();
             paths.extend(globs(&dir, &[g("**")]).unwrap());
             paths.extend(cache_globs(&dir, &[g("**")]).unwrap());
@@ -3571,7 +3572,7 @@ mod tests {
                 }
             }
             #[cfg(unix)]
-            for path in locked {
+            for path in _locked {
                 use std::os::unix::fs::PermissionsExt;
                 std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
             }

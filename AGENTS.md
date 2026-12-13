@@ -264,7 +264,9 @@ do not tag by hand.
 `release`) both call the reusable `quality.yml`, which runs fmt, clippy, `cargo
 test --workspace --locked`, and `cargo audit --deny warnings` — one matrix entry
 each, all four inside the pinned `task-build` image, so CI uses exactly the
-toolchain the release build uses. Generated code **must** pass those checks.
+toolchain the release build uses. The `windows` job runs clippy, selected path
+and environment unit tests and `crates/task/tests/windows.rs` on
+`windows-2025`. Generated code **must** pass all checks.
 Commit dependency changes with their `Cargo.lock` updates. `build.sh` and
 `lint.sh` also pass `--locked`, so local runs reject a stale lockfile too.
 

@@ -23,11 +23,10 @@ pub fn owner(_path: &Path) -> io::Result<i64> {
     Ok(-1)
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 
-    #[cfg(unix)]
     #[test]
     fn owner_of_existing_file_matches_process() {
         use std::io::Write;
@@ -44,14 +43,12 @@ mod tests {
         assert_eq!(got, i64::from(expected));
     }
 
-    #[cfg(unix)]
     #[test]
     fn owner_of_missing_file_errors() {
         let missing = Path::new("/nonexistent/taskcore/definitely/missing");
         assert!(owner(missing).is_err());
     }
 
-    #[cfg(unix)]
     unsafe extern "C" {
         #[link_name = "getuid"]
         fn libc_getuid() -> u32;
