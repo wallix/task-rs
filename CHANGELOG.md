@@ -11,6 +11,9 @@
   the name can briefly disappear. Windows and filesystems with neither no-replace
   renames nor hard links still expose writes in progress. On Unix, journaled
   restores flush the staged replacement before moving the original.
+- **Cache restores now remove replaced files before making directories
+  read-only.** This prevents leftover `.task-restore-*` files and the
+  resulting cleanup warning.
 
 ## v4.16.1 - 2026-12-13
 

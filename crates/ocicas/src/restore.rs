@@ -1169,13 +1169,16 @@ impl Written {
         first.map_or(Ok(()), Err)
     }
 
-    /// Keep the restore: durably mark it kept, then apply the restored
-    /// directories' modes, innermost first, and drop the originals it moved
-    /// aside (each only if its name still holds that original). Flush renames
-    /// before writing the journal's commit mark so a power loss cannot leave
-    /// the mark without the renames. A failure
-    /// before the mark hands the restore back, still to be undone
-    /// ([`CommitError::NotKept`]); one after leaves it kept
+    /// Keep the restore. For journaled restores, flush renames where supported
+    /// before syncing the commit mark so the mark cannot survive a power loss
+    /// without the renames.
+    ///
+    /// Remove displaced originals after commit. On Unix, remove a file only
+    /// if its device and inode still match. Apply directory modes last, in
+    /// reverse entry order (innermost first for parent-first entries).
+    ///
+    /// A failure before or while marking the restore returns it for undo
+    /// ([`CommitError::NotKept`]). A later failure leaves the restore committed
     /// ([`CommitError::Cleanup`]).
     pub fn commit(mut self) -> std::result::Result<(), CommitError> {
         let root = match capfs::open_ambient_dir(&self.base, cap_primitives::ambient_authority()) {
@@ -1209,12 +1212,7 @@ impl Written {
                 first = Some(e);
             }
         };
-        for (parts, mode) in self.dir_modes.iter().rev() {
-            note(in_parent(&root, parts, |parent, leaf| {
-                let dir = open_nofollow(parent, leaf, true)?;
-                Ok(set_mode(&dir, *mode)?)
-            }));
-        }
+        // A read-only directory mode can prevent unlinking the originals.
         for aside in &self.asides {
             note(in_parent(&root, &aside.parts, |dir, _| {
                 let name = Path::new(&aside.aside);
@@ -1222,6 +1220,12 @@ impl Written {
                     Some(id) if id == aside.id => Ok(capfs::remove_file(dir, name)?),
                     _ => Ok(()),
                 }
+            }));
+        }
+        for (parts, mode) in self.dir_modes.iter().rev() {
+            note(in_parent(&root, parts, |parent, leaf| {
+                let dir = open_nofollow(parent, leaf, true)?;
+                Ok(set_mode(&dir, *mode)?)
             }));
         }
         if let Some(j) = self.journal {
@@ -2692,6 +2696,38 @@ mod tests {
         let names: Vec<_> = std::fs::read_dir(&base).unwrap().flatten().collect();
         assert_eq!(names.len(), 1);
         assert_eq!(std::fs::read(base.join("f")).unwrap(), b"x");
+    }
+
+    /// Committing a restore removes originals even in nested directories
+    /// restored read-only, leaving nothing for recovery.
+    #[cfg(unix)]
+    #[test]
+    fn commit_drops_the_originals_of_directories_it_makes_read_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = tmp("commit-ro");
+        let journal = tmp("commit-ro-journal");
+        std::fs::create_dir_all(base.join("d/e")).unwrap();
+        std::fs::write(base.join("d/f"), b"mine").unwrap();
+        std::fs::write(base.join("d/e/g"), b"mine").unwrap();
+        let mut tree = Tree::open(&base).unwrap();
+        tree.journal_in(&journal).unwrap();
+        tree.dir(&p("d"), 0o555).unwrap();
+        tree.dir(&p("d/e"), 0o555).unwrap();
+        tree.file(&p("d/f"), 0o644, 1, &b"x"[..]).unwrap();
+        tree.file(&p("d/e/g"), 0o644, 1, &b"y"[..]).unwrap();
+        let committed = tree.finish().commit();
+        // Restore write access before asserting so the tree can be removed.
+        let modes = ["d", "d/e"].map(|d| {
+            let mode = std::fs::metadata(base.join(d)).map(|m| m.permissions().mode() & 0o777);
+            let _ = std::fs::set_permissions(base.join(d), std::fs::Permissions::from_mode(0o755));
+            mode.ok()
+        });
+        committed.unwrap();
+        assert_eq!(modes, [Some(0o555), Some(0o555)]);
+        assert_eq!(names(&base.join("d")), ["e", "f"]);
+        assert_eq!(names(&base.join("d/e")), ["g"]);
+        assert!(recover(&journal).is_empty());
+        assert_eq!(std::fs::read_dir(&journal).unwrap().count(), 0);
     }
 
     #[cfg(unix)]
