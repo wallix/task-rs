@@ -443,18 +443,53 @@ impl Journal {
             made = parent;
         }
         std::fs::create_dir_all(dir)?;
-        let path = dir.join(format!("{}.journal", aside_name()));
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&path)?;
-        file.lock()?;
-        writeln!(file, "{}", serde_json::to_string(&base.to_string_lossy())?)?;
-        Ok(Self {
-            file,
-            path,
-            unlinked,
-        })
+        // Use .new until we hold the lock and have written the base path.
+        // Otherwise recovery could lock the journal first and remove it
+        // as abandoned. A stall past ABANDONED_START or clock skew can
+        // make the .new file look stale. If recovery removes it, our
+        // rename fails and we retry with a new name.
+        let mut tries = 3u8;
+        loop {
+            let name = aside_name();
+            let new = dir.join(format!("{name}.{NEW_JOURNAL}"));
+            let path = dir.join(format!("{name}.journal"));
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&new)?;
+            hook("journal created");
+            let begun = file
+                .lock()
+                .and_then(|()| {
+                    let base = serde_json::to_string(&base.to_string_lossy())?;
+                    writeln!(file, "{base}")
+                })
+                .and_then(|()| {
+                    hook("journal begun");
+                    std::fs::rename(&new, &path)
+                });
+            match begun {
+                Ok(()) => {
+                    return Ok(Self {
+                        file,
+                        path,
+                        unlinked,
+                    });
+                }
+                Err(e) => {
+                    // No files have moved yet. Ignore cleanup errors so
+                    // they don't mask the lock, write or rename failure.
+                    let _ = std::fs::remove_file(&new);
+                    tries = tries.saturating_sub(1);
+                    if e.kind() != std::io::ErrorKind::NotFound || tries == 0 {
+                        return Err(Error::Io(std::io::Error::new(
+                            e.kind(),
+                            format!("journal {}: {e}", path.display()),
+                        )));
+                    }
+                }
+            }
+        }
     }
 
     /// Sync the displacement record before moving the original. On Unix,
@@ -561,6 +596,10 @@ pub fn recover(journal_dir: &Path) -> Vec<String> {
     };
     for entry in entries.flatten() {
         let path = entry.path();
+        if path.extension().is_some_and(|e| e == NEW_JOURNAL) {
+            drop_abandoned_start(&path);
+            continue;
+        }
         if path.extension().is_none_or(|e| e != "journal") {
             continue;
         }
@@ -816,6 +855,32 @@ fn keep_as(dir: &File, aside: &Path, what: &str, leaf: &Path) -> String {
     match no_replace_move(dir, aside, Path::new(&kept)) {
         Ok(()) => kept,
         Err(_) => aside.to_string_lossy().into_owned(),
+    }
+}
+
+/// Journal extension while the restore takes the lock and writes the base path.
+const NEW_JOURNAL: &str = "new";
+
+/// Give the restore time to lock its .new file before [`recover`] assumes
+/// the restore was killed during startup.
+const ABANDONED_START: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Silently remove a .new file if it is at least [`ABANDONED_START`] old
+/// and we can lock it. No files have moved yet.
+fn drop_abandoned_start(path: &Path) {
+    let Ok(file) = std::fs::OpenOptions::new().write(true).open(path) else {
+        return;
+    };
+    let stale = file
+        .metadata()
+        .and_then(|m| m.modified())
+        .ok()
+        // If the clock moved back, treat a future timestamp as fresh.
+        .and_then(|t| t.elapsed().ok())
+        .is_some_and(|age| age >= ABANDONED_START);
+    if stale && file.try_lock().is_ok() {
+        drop(file);
+        let _ = std::fs::remove_file(path);
     }
 }
 
@@ -2632,6 +2697,97 @@ mod tests {
         assert_eq!(done.len(), 1, "{done:?}");
         assert_eq!(std::fs::read(base.join("filled")).unwrap(), b"x");
         assert_eq!(std::fs::read_dir(&journal).unwrap().count(), 0);
+    }
+
+    /// Recovery leaves a fresh .new file alone both before the lock
+    /// and just before the rename.
+    #[cfg(unix)]
+    #[test]
+    fn a_starting_restores_journal_is_left_alone() {
+        let base = tmp("starting");
+        let journal = tmp("starting-journal");
+        std::fs::write(base.join("f"), b"mine").unwrap();
+        let dir = journal.clone();
+        on_hook(move |now| {
+            if now == "journal created" || now == "journal begun" {
+                assert!(recover(&dir).is_empty());
+                assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "{now}");
+            }
+        });
+        let mut tree = Tree::open(&base).unwrap();
+        let begun = tree.journal_in(&journal);
+        no_hook();
+        begun.unwrap();
+        tree.file(&p("f"), 0o644, 6, &b"cached"[..]).unwrap();
+        abandon(tree);
+        let done = recover(&journal);
+        assert_eq!(done.len(), 1, "{done:?}");
+        assert_eq!(std::fs::read(base.join("f")).unwrap(), b"mine");
+        assert_eq!(std::fs::read_dir(&journal).unwrap().count(), 0);
+    }
+
+    /// If clock skew makes a fresh journal look stale and recovery removes
+    /// it, the restore retries with a new name.
+    #[cfg(unix)]
+    #[test]
+    fn a_journal_taken_for_stale_as_it_starts_is_begun_again() {
+        let base = tmp("restarted");
+        let journal = tmp("restarted-journal");
+        let dir = journal.clone();
+        let raced = std::rc::Rc::new(std::cell::Cell::new(false));
+        let seen = raced.clone();
+        on_hook(move |now| {
+            if now == "journal created" && !seen.replace(true) {
+                let new = std::fs::read_dir(&dir).unwrap().next().unwrap().unwrap();
+                let f = std::fs::File::options()
+                    .write(true)
+                    .open(new.path())
+                    .unwrap();
+                f.set_modified(std::time::SystemTime::now() - ABANDONED_START)
+                    .unwrap();
+                drop(f);
+                assert!(recover(&dir).is_empty());
+                assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+            }
+        });
+        let mut tree = Tree::open(&base).unwrap();
+        let begun = tree.journal_in(&journal);
+        no_hook();
+        begun.unwrap();
+        assert!(raced.get());
+        let all = names(&journal);
+        assert_eq!(all.len(), 1, "{all:?}");
+        assert!(all[0].ends_with(".journal"), "{all:?}");
+        tree.finish().commit().unwrap();
+        assert_eq!(std::fs::read_dir(&journal).unwrap().count(), 0);
+    }
+
+    /// Recovery removes a .new file left by an interrupted restore only
+    /// once the file is stale and unlocked.
+    #[cfg(unix)]
+    #[test]
+    fn recover_removes_a_stale_journal_left_half_begun() {
+        let journal = tmp("half-begun");
+        let fresh = journal.join(format!("a.{NEW_JOURNAL}"));
+        let stale = journal.join(format!("b.{NEW_JOURNAL}"));
+        std::fs::write(&fresh, b"").unwrap();
+        let old = std::time::SystemTime::now() - ABANDONED_START;
+        let f = std::fs::File::create(&stale).unwrap();
+        f.set_modified(old).unwrap();
+        drop(f);
+        let held = std::fs::File::create(journal.join(format!("c.{NEW_JOURNAL}"))).unwrap();
+        held.set_modified(old).unwrap();
+        held.lock().unwrap();
+        let future = journal.join(format!("d.{NEW_JOURNAL}"));
+        let f = std::fs::File::create(&future).unwrap();
+        f.set_modified(std::time::SystemTime::now() + ABANDONED_START)
+            .unwrap();
+        drop(f);
+        assert!(recover(&journal).is_empty());
+        assert!(future.exists());
+        assert!(fresh.exists());
+        assert!(!stale.exists());
+        assert!(journal.join(format!("c.{NEW_JOURNAL}")).exists());
     }
 
     #[cfg(unix)]

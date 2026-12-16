@@ -14,6 +14,8 @@
 - **Cache restores now remove replaced files before making directories
   read-only.** This prevents leftover `.task-restore-*` files and the
   resulting cleanup warning.
+- **A cache restore can still be undone after a crash** even if it started
+  while another `task` was recovering interrupted restores.
 
 ## v4.16.1 - 2026-12-13
 
