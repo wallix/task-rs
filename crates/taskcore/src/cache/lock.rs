@@ -348,7 +348,11 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let base = std::env::temp_dir().join(format!("task-lock-test-{}-{id}", std::process::id()));
+        // Parallel tests can read the same clock tick.
+        static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let base =
+            std::env::temp_dir().join(format!("task-lock-test-{}-{id}-{n}", std::process::id()));
         std::fs::create_dir_all(&base).unwrap();
         base
     }

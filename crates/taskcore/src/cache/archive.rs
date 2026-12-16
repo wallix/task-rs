@@ -1338,11 +1338,16 @@ mod tests {
         base
     }
 
-    fn fastid() -> u64 {
+    /// The timestamp distinguishes runs. The counter distinguishes calls
+    /// in the same clock tick.
+    fn fastid() -> String {
+        use std::sync::atomic::{AtomicU64, Ordering};
         use std::time::{SystemTime, UNIX_EPOCH};
-        SystemTime::now()
+        static N: AtomicU64 = AtomicU64::new(0);
+        let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
-            .as_nanos() as u64
+            .as_nanos();
+        format!("{nanos}-{}", N.fetch_add(1, Ordering::Relaxed))
     }
 }

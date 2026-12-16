@@ -2293,13 +2293,16 @@ mod tests {
 
     /// A directory holding one source, and a task over it running `cmds`.
     fn sourced(cmds: Vec<Cmd>) -> (String, Task) {
+        // Parallel tests can read the same clock tick.
+        static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let dir = std::env::temp_dir().join(format!(
-            "taskcore-lazy-{}-{}",
+            "taskcore-lazy-{}-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
-                .as_nanos()
+                .as_nanos(),
+            N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         ));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("s.txt"), "s").unwrap();
