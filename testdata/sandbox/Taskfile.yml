@@ -80,6 +80,12 @@ tasks:
     cmds:
       - cat secret/key
 
+  killed-by-signal:
+    sources: [src/**]
+    sandbox: true
+    cmds:
+      - sh -c 'kill -TERM $$'
+
   if-reads-outside-sources:
     sources: [src/**]
     sandbox: true

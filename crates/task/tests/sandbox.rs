@@ -232,6 +232,21 @@ fn an_ignored_denial_is_not_pointed_at_the_sandbox() {
     }
 }
 
+/// SIGTERM still fails the task with status 143, without the Landlock hint.
+#[test]
+fn a_signal_is_not_pointed_at_the_sandbox() {
+    if !available("landlock") {
+        return;
+    }
+    let dir = stage("sandbox");
+    let r = run_with_env(&dir, &["killed-by-signal"], &[("TASK_SANDBOX", "landlock")]);
+    let out = r.combined();
+    assert!(!r.ok(), "expected a failure: {out}");
+    assert!(out.contains("status 143"), "{out}");
+    assert!(!out.contains("ran sandboxed"), "{out}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn landlock_mode_runs_sandboxed() {
     if !available("landlock") {

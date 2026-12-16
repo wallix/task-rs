@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- **Landlock skips the "ran sandboxed" hint about missing `sources` for exit
+  statuses 129–192** except SIGABRT (134) and SIGSEGV (139). Denied access
+  can cause either signal.
+
 ## v4.16.1 - 2026-12-13
 
 - **Windows `sources` and `generates` accept drive and network share paths,**

@@ -1713,8 +1713,8 @@ impl Executor {
             let before = sandbox.as_ref().map_or(0, Sandbox::denial_count);
             let run_result = execext::run_command(opts).await;
             drop(_permit);
-            let failed = !ignore_error && exited_nonzero(&run_result);
-            let denied = self.report_sandbox(t, sandbox.as_ref(), failed, before);
+            let hint = !ignore_error && denial_may_explain(&run_result);
+            let denied = self.report_sandbox(t, sandbox.as_ref(), hint, before);
             sandbox_verdict(t, denied)?;
             return run_result.map_err(ExecutorError::Exec);
         }
@@ -1764,8 +1764,8 @@ impl Executor {
             );
         }
         // After the command's own output, which `group` only now flushed.
-        let failed = !ignore_error && exited_nonzero(&run_result);
-        let denied = self.report_sandbox(t, sandbox.as_ref(), failed, before);
+        let hint = !ignore_error && denial_may_explain(&run_result);
+        let denied = self.report_sandbox(t, sandbox.as_ref(), hint, before);
         sandbox_verdict(t, denied)?;
         run_result.map_err(ExecutorError::Exec)
     }
@@ -2064,13 +2064,7 @@ impl Executor {
     /// the same layers (the parallel `deps` of a called task) may have made
     /// it, and may be the one to print it: both fail, whichever made it, as
     /// the supervisor cannot tell commands sharing its filter apart.
-    fn report_sandbox(
-        &self,
-        t: &Task,
-        sandbox: Option<&Sandbox>,
-        failed: bool,
-        before: u64,
-    ) -> bool {
+    fn report_sandbox(&self, t: &Task, sandbox: Option<&Sandbox>, hint: bool, before: u64) -> bool {
         let Some(sandbox) = sandbox else {
             return false;
         };
@@ -2132,7 +2126,7 @@ impl Executor {
             };
             logger.errf(color, &format!("task: [{}] sandbox: {what}\n", t.name()));
         }
-        if failed && matches!(sandbox.backend, Backend::Landlock(_)) {
+        if hint && matches!(sandbox.backend, Backend::Landlock(_)) {
             logger.errf(
                 Color::Yellow,
                 &format!(
@@ -2588,10 +2582,25 @@ fn sandbox_verdict(t: &Task, denied: bool) -> Result<(), ExecutorError> {
     Ok(())
 }
 
-/// Whether a command ran and failed, the only failure a sandbox denial can
-/// explain (not a shell syntax error, say).
-fn exited_nonzero(result: &Result<(), execext::Error>) -> bool {
-    matches!(result, Err(execext::Error::NonZeroExit(_)))
+/// Only nonzero exits qualify for the Landlock hint. Shell errors such as
+/// syntax errors have no exit status here.
+///
+/// The shell reports signal `n` as `128 + n`. Treat statuses 129–192 (through
+/// SIGRTMAX) as signals even for explicit exits like `exit 130`, since only
+/// the status reaches this check.
+///
+/// Keep the hint for SIGABRT and SIGSEGV. After denied access, an uncaught
+/// C++ `filesystem_error` can abort the process, and a C program can segfault
+/// if it dereferences the null pointer returned by `fopen`.
+fn denial_may_explain(result: &Result<(), execext::Error>) -> bool {
+    let Err(execext::Error::NonZeroExit(code)) = result else {
+        return false;
+    };
+    match code.checked_sub(128).map(i32::from) {
+        Some(libc::SIGABRT | libc::SIGSEGV) => true,
+        Some(signal) => !(1..=64).contains(&signal),
+        None => true,
+    }
 }
 
 /// The `TMPDIR` of a sandboxed task's run, removed with what its commands left
@@ -2828,6 +2837,23 @@ impl std::io::Write for SharedBytes {
 #[cfg(test)]
 mod tests {
     use super::CallPath;
+
+    /// Only SIGABRT and SIGSEGV qualify within the inclusive signal range.
+    #[test]
+    fn a_command_killed_by_a_signal_is_not_a_denial() {
+        use super::denial_may_explain as hint;
+        use crate::execext::Error::{Io, NonZeroExit};
+        for code in [1, 126, 128, 193, 255] {
+            assert!(hint(&Err(NonZeroExit(code))), "{code}");
+        }
+        for code in [129, 135, 143, 192] {
+            assert!(!hint(&Err(NonZeroExit(code))), "{code}");
+        }
+        assert!(hint(&Err(NonZeroExit(134))));
+        assert!(hint(&Err(NonZeroExit(139))));
+        assert!(!hint(&Err(Io(std::io::ErrorKind::BrokenPipe.into()))));
+        assert!(!hint(&Ok(())));
+    }
 
     /// A lock released by one path of the run while another already holds it
     /// again is still the run's: a third path waiting on it waits on this run.
