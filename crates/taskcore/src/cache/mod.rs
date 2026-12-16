@@ -793,14 +793,13 @@ async fn save_oci(
     }
 }
 
-/// A unique temp path for a cache zip in the system temp directory.
+/// A cache ZIP path in the system temp directory. The PID separates live
+/// processes and the counter separates saves even in the same clock tick.
 fn temp_zip_path() -> std::path::PathBuf {
-    use std::time::{SystemTime, UNIX_EPOCH};
-    let id = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    std::env::temp_dir().join(format!("task-cache-{}-{id}.zip", std::process::id()))
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SAVES: AtomicU64 = AtomicU64::new(0);
+    let n = SAVES.fetch_add(1, Ordering::Relaxed);
+    std::env::temp_dir().join(format!("task-cache-{}-{n}.zip", std::process::id()))
 }
 
 /// Move `src` to `dst`, falling back to copy+remove when they are on different
@@ -848,6 +847,12 @@ mod tests {
                 "{dir}"
             );
         }
+    }
+
+    #[test]
+    fn temp_zip_paths_differ_between_saves() {
+        let paths: std::collections::HashSet<_> = (0..1000).map(|_| temp_zip_path()).collect();
+        assert_eq!(paths.len(), 1000);
     }
 
     /// A verified restore that cannot be marked kept is undone, not kept with

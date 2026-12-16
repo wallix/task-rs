@@ -16,6 +16,9 @@
   resulting cleanup warning.
 - **A cache restore can still be undone after a crash** even if it started
   while another `task` was recovering interrupted restores.
+- **Parallel saves to a local cache no longer risk storing one task's outputs
+  under another task's key.** Saves in the same clock tick now use separate
+  temporary files.
 
 ## v4.16.1 - 2026-12-13
 
