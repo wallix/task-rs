@@ -5,7 +5,7 @@ name: Quality
 # rather than relying on a separate ci.yml run happening to have passed for that commit.
 #
 # Linux checks use build.sh's task-build image. The Nix flake pins rustc,
-# clippy, rustfmt and cargo-audit. Windows tests run natively with the
+# clippy, rustfmt and cargo-audit. Windows and macOS tests run natively with the
 # toolchain pinned in rust-toolchain.toml.
 #
 # One matrix entry per check runs them in parallel; add an entry for a new check.
@@ -120,6 +120,24 @@ jobs:
           templater::tests::join_path templater::tests::jinja_mode
           executor::watch::tests cache::tests::remote_entries
           cache::tests::windows_ cache::archive::tests::windows_
+          cache::tests::a_restore_that_cannot_be_kept_is_undone
+
+      - name: ocicas unit tests
+        run: cargo test -p ocicas --lib --locked
 
       - name: Black-box tests
         run: cargo test -p task --test windows --locked
+
+  # Linux CI can't test macOS file exchanges via renameatx_np during restore.
+  macos:
+    name: macos
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: ocicas unit tests
+        run: cargo test -p ocicas --lib --locked
