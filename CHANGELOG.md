@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## v4.16.2 - 2026-12-16
+
 - **Landlock skips the "ran sandboxed" hint about missing `sources` for exit
   statuses 129–192** except SIGABRT (134) and SIGSEGV (139). Denied access
   can cause either signal.

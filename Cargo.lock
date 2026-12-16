@@ -1853,7 +1853,7 @@ dependencies = [
 
 [[package]]
 name = "ocicas"
-version = "4.16.1"
+version = "4.16.2"
 dependencies = [
  "bytes",
  "cap-primitives",
@@ -2676,7 +2676,7 @@ dependencies = [
 
 [[package]]
 name = "task"
-version = "4.16.1"
+version = "4.16.2"
 dependencies = [
  "anyhow",
  "clap",
@@ -2694,7 +2694,7 @@ dependencies = [
 
 [[package]]
 name = "taskcore"
-version = "4.16.1"
+version = "4.16.2"
 dependencies = [
  "brush-builtins",
  "brush-core",
