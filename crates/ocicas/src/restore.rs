@@ -11,6 +11,13 @@
 //! unlinked first, never truncated or chmodded), and modes lose setuid,
 //! setgid and sticky.
 //!
+//! A journaled restore syncs the displacement record before moving each
+//! original. Where supported, it flushes the affected directories before
+//! marking the restore committed so a power loss cannot leave the mark
+//! without the renames. Syncing every restored file would slow large
+//! restores, so file contents can be incomplete after a power loss, just
+//! as for files a build has just written.
+//!
 //! Neither the entry count nor the total size is bounded here: a legitimate
 //! set can be arbitrarily large, so a restore can fill the disk up to the
 //! sizes the set declares, never past them.
@@ -352,11 +359,28 @@ fn stamp(_dir: &File, _leaf: &Path) -> Result<Option<Stamp>> {
 struct Journal {
     file: File,
     path: PathBuf,
+    /// The first [`Journal::record`] flushes this list and clears it. It
+    /// includes the journal directory and the parent of each new directory.
+    unlinked: Vec<PathBuf>,
 }
 
 impl Journal {
     fn create(dir: &Path, base: &Path) -> Result<Self> {
         use std::io::Write as _;
+        // Walk up to and include the first existing directory.
+        let mut unlinked = vec![dir.to_path_buf()];
+        let mut made = dir;
+        while !made.exists()
+            && let Some(parent) = made.parent()
+        {
+            let parent = if parent.as_os_str().is_empty() {
+                Path::new(".")
+            } else {
+                parent
+            };
+            unlinked.push(parent.to_path_buf());
+            made = parent;
+        }
         std::fs::create_dir_all(dir)?;
         let path = dir.join(format!("{}.journal", aside_name()));
         let mut file = std::fs::OpenOptions::new()
@@ -365,13 +389,38 @@ impl Journal {
             .open(&path)?;
         file.lock()?;
         writeln!(file, "{}", serde_json::to_string(&base.to_string_lossy())?)?;
-        Ok(Self { file, path })
+        Ok(Self {
+            file,
+            path,
+            unlinked,
+        })
     }
 
+    /// Sync the displacement record before moving the original. On Unix,
+    /// also flush the journal's directory chain on the first record.
     fn record(&mut self, aside: &Aside) -> Result<()> {
         use std::io::Write as _;
         writeln!(self.file, "{}", serde_json::to_string(aside)?)?;
-        Ok(self.file.sync_data()?)
+        self.file.sync_data()?;
+        #[cfg(unix)]
+        {
+            let existing = self.unlinked.len().saturating_sub(1);
+            for (i, dir) in self.unlinked.iter().enumerate() {
+                match File::open(dir) {
+                    Ok(dir) => sync_handle(&dir)?,
+                    // The first existing parent may be unreadable. In that
+                    // case the journal name has the same durability as a
+                    // file the build creates there.
+                    Err(e)
+                        if i > 0
+                            && i == existing
+                            && e.kind() == std::io::ErrorKind::PermissionDenied => {}
+                    Err(e) => return Err(e.into()),
+                }
+            }
+        }
+        self.unlinked.clear();
+        Ok(())
     }
 
     /// Records what the restore wrote at a name it moved an original from.
@@ -474,7 +523,7 @@ pub fn recover(journal_dir: &Path) -> Vec<String> {
                     committed = true;
                 }
             }
-            for aside in asides {
+            for aside in &asides {
                 let name = aside.parts.join("/");
                 let r = in_parent(&root, &aside.parts, |parent, leaf| {
                     let original = Path::new(&aside.aside);
@@ -539,6 +588,14 @@ pub fn recover(journal_dir: &Path) -> Vec<String> {
                     done.push(format!("could not clean up {name:?}: {e}"));
                 }
             }
+            // Keep the journal for another recovery if the renames
+            // cannot be flushed.
+            if let Err(e) = sync_parents(&root, &asides) {
+                done.push(format!(
+                    "could not flush what an interrupted restore left: {e}"
+                ));
+                continue;
+            }
         }
         drop(file);
         let _ = std::fs::remove_file(&path);
@@ -570,6 +627,43 @@ fn no_replace_move(dir: &File, from: &Path, to: &Path) -> Result<()> {
         }
     }
 }
+
+/// Flush renames in `dir` where the filesystem supports directory sync.
+#[cfg(unix)]
+fn sync_dir(dir: &File) -> std::io::Result<()> {
+    // Reopen for reading because the walk's handle may not support sync.
+    sync_handle(&open_nofollow(dir, Path::new("."), true)?)
+}
+
+/// Ignore only errors indicating that directory sync is unsupported.
+#[cfg(unix)]
+fn sync_handle(dir: &File) -> std::io::Result<()> {
+    match dir.sync_all() {
+        Err(e) if matches!(e.raw_os_error(), Some(libc::EINVAL | libc::ENOTSUP)) => Ok(()),
+        r => r,
+    }
+}
+
+#[cfg(not(unix))]
+fn sync_dir(_dir: &File) -> std::io::Result<()> {
+    Ok(())
+}
+
+/// Let tests simulate a concurrent writer or interrupt a restore at a
+/// specific point.
+#[cfg(test)]
+fn hook(point: &'static str) {
+    let f = tests::HOOK.with(|h| h.borrow_mut().take());
+    if let Some(mut f) = f {
+        f(point);
+        tests::HOOK.with(|h| {
+            h.borrow_mut().get_or_insert(f);
+        });
+    }
+}
+
+#[cfg(not(test))]
+fn hook(_point: &'static str) {}
 
 /// Why [`Written::commit`] failed.
 #[derive(Debug)]
@@ -652,7 +746,10 @@ impl Written {
         for aside in self.asides.iter().rev() {
             note(put_back(&root, aside));
         }
-        // Every original is back (or reported): the journal is done with.
+        // Keep the journal until undo and the directory flush both succeed.
+        if first.is_none() && self.journal.is_some() {
+            first = sync_parents(&root, &self.asides).err();
+        }
         if first.is_none()
             && let Some(j) = self.journal
         {
@@ -663,7 +760,9 @@ impl Written {
 
     /// Keep the restore: durably mark it kept, then apply the restored
     /// directories' modes, innermost first, and drop the originals it moved
-    /// aside (each only if its name still holds that original). A failure
+    /// aside (each only if its name still holds that original). Flush renames
+    /// before writing the journal's commit mark so a power loss cannot leave
+    /// the mark without the renames. A failure
     /// before the mark hands the restore back, still to be undone
     /// ([`CommitError::NotKept`]); one after leaves it kept
     /// ([`CommitError::Cleanup`]).
@@ -677,9 +776,15 @@ impl Written {
                 });
             }
         };
-        if let Some(j) = &mut self.journal
-            && let Err(error) = j.committing()
-        {
+        let marked = if self.journal.is_some() {
+            sync_parents(&root, &self.asides).and_then(|()| {
+                hook("before the commit mark");
+                self.journal.as_mut().map_or(Ok(()), Journal::committing)
+            })
+        } else {
+            Ok(())
+        };
+        if let Err(error) = marked {
             return Err(CommitError::NotKept {
                 written: Box::new(self),
                 error,
@@ -713,6 +818,27 @@ impl Written {
         }
         first.map_or(Ok(()), |e| Err(CommitError::Cleanup(e)))
     }
+}
+
+/// Flush each parent directory in `asides` once.
+fn sync_parents(root: &File, asides: &[Aside]) -> Result<()> {
+    #[cfg(test)]
+    if tests::FAIL_SYNC.with(|f| f.get()) {
+        return Err(Error::Io(std::io::Error::other("injected flush failure")));
+    }
+    let dirs: BTreeSet<&[String]> = asides
+        .iter()
+        .filter_map(|a| a.parts.split_last().map(|(_, dir)| dir))
+        .collect();
+    for dir in dirs {
+        match open_parent(root, dir, false, &mut Vec::new()) {
+            Ok(dir) => sync_dir(&dir)?,
+            // Skip parents that no longer exist.
+            Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
 }
 
 /// Run `f` with the handle on the directory holding `parts` and its leaf,
@@ -1388,6 +1514,16 @@ fn make_symlink(
 mod tests {
     use super::*;
 
+    thread_local! {
+        /// Fail directory flushes in this thread's `sync_parents` calls.
+        pub(super) static FAIL_SYNC: std::cell::Cell<bool> =
+            const { std::cell::Cell::new(false) };
+        /// Called at each [`hook`] point of this thread's restores.
+        #[allow(clippy::type_complexity)]
+        pub(super) static HOOK: std::cell::RefCell<Option<Box<dyn FnMut(&'static str)>>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
     #[test]
     fn components_refuses_names_that_leave_the_root() {
         for name in [
@@ -1763,6 +1899,107 @@ mod tests {
         let names: Vec<_> = std::fs::read_dir(&base).unwrap().flatten().collect();
         assert_eq!(names.len(), 1);
         assert_eq!(std::fs::read(base.join("f")).unwrap(), b"x");
+    }
+
+    #[cfg(unix)]
+    fn names(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[cfg(unix)]
+    fn on_hook(f: impl FnMut(&'static str) + 'static) {
+        HOOK.with(|h| *h.borrow_mut() = Some(Box::new(f)));
+    }
+
+    #[cfg(unix)]
+    fn no_hook() {
+        HOOK.with(|h| h.borrow_mut().take());
+    }
+
+    /// Simulate a kill by unwinding at `point` before restore cleanup.
+    #[cfg(unix)]
+    fn killed_at(point: &'static str, f: impl FnOnce()) {
+        on_hook(move |at| {
+            if at == point {
+                std::panic::resume_unwind(Box::new(point));
+            }
+        });
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
+        no_hook();
+        match r {
+            Ok(()) => panic!("never reached {point:?}"),
+            Err(e) if e.downcast_ref::<&str>() == Some(&point) => {}
+            Err(e) => std::panic::resume_unwind(e),
+        }
+    }
+
+    /// Leave the journal unlocked on disk as a killed restore would.
+    #[cfg(unix)]
+    fn abandon(tree: Tree) {
+        let Written { journal, .. } = tree.finish();
+        drop(journal.map(|j| j.file));
+    }
+
+    /// Recovery undoes a restore interrupted between the directory flush
+    /// and the commit mark. A normal commit keeps the replacement.
+    #[cfg(unix)]
+    #[test]
+    fn recover_after_a_kill_around_the_commit_mark() {
+        let base = tmp("mark");
+        let journal = tmp("mark-journal");
+        std::fs::create_dir(base.join("d")).unwrap();
+        std::fs::write(base.join("d/f"), b"mine").unwrap();
+        let mut tree = Tree::open(&base).unwrap();
+        tree.journal_in(&journal).unwrap();
+        tree.file(&p("d/f"), 0o644, 6, &b"cached"[..]).unwrap();
+        let written = tree.finish();
+        killed_at("before the commit mark", || {
+            let _ = written.commit();
+        });
+        let done = recover(&journal);
+        assert_eq!(done.len(), 1, "{done:?}");
+        assert_eq!(std::fs::read(base.join("d/f")).unwrap(), b"mine");
+        assert_eq!(names(&base.join("d")), ["f"]);
+
+        let mut tree = Tree::open(&base).unwrap();
+        tree.journal_in(&journal).unwrap();
+        tree.file(&p("d/f"), 0o644, 6, &b"cached"[..]).unwrap();
+        tree.finish().commit().unwrap();
+        assert_eq!(std::fs::read(base.join("d/f")).unwrap(), b"cached");
+        assert_eq!(names(&base.join("d")), ["f"]);
+        assert_eq!(std::fs::read_dir(&journal).unwrap().count(), 0);
+    }
+
+    /// After a failed flush, the next recovery retries with the same journal.
+    #[cfg(unix)]
+    #[test]
+    fn recover_keeps_the_journal_when_the_flush_fails() {
+        let base = tmp("unflushed");
+        let journal = tmp("unflushed-journal");
+        std::fs::write(base.join("f"), b"mine").unwrap();
+        let mut tree = Tree::open(&base).unwrap();
+        tree.journal_in(&journal).unwrap();
+        tree.file(&p("f"), 0o644, 6, &b"cached"[..]).unwrap();
+        abandon(tree);
+        FAIL_SYNC.with(|f| f.set(true));
+        let done = recover(&journal);
+        FAIL_SYNC.with(|f| f.set(false));
+        assert!(
+            done.iter().any(|d| d.starts_with("could not flush")),
+            "{done:?}"
+        );
+        assert_eq!(std::fs::read(base.join("f")).unwrap(), b"mine");
+        assert_eq!(std::fs::read_dir(&journal).unwrap().count(), 1);
+        let done = recover(&journal);
+        assert!(done.is_empty(), "{done:?}");
+        assert_eq!(names(&base), ["f"]);
+        assert_eq!(std::fs::read_dir(&journal).unwrap().count(), 0);
     }
 
     #[test]
