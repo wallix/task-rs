@@ -5,6 +5,12 @@
 - **Landlock skips the "ran sandboxed" hint about missing `sources` for exit
   statuses 129–192** except SIGABRT (134) and SIGSEGV (139). Denied access
   can cause either signal.
+- **On Unix, cache restores stage regular files before publishing them.**
+  Where the filesystem supports atomic exchange (ext4, XFS, Btrfs, tmpfs,
+  APFS), readers see the complete old or new file, even during undo. Otherwise
+  the name can briefly disappear. Windows and filesystems with neither no-replace
+  renames nor hard links still expose writes in progress. On Unix, journaled
+  restores flush the staged replacement before moving the original.
 
 ## v4.16.1 - 2026-12-13
 

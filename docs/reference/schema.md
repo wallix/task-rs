@@ -932,11 +932,23 @@ generates checksum is taken out again before the task runs, the files it
 replaced put back, and the restored directories' permissions applied only once
 it verifies. A restore that fails partway is taken out the same way, and
 counts as a miss. If taking a restore out fails, the task fails rather than
-run among the restored files, and so does `--import-cache`. A restore cut short (the process killed) leaves the originals
-it moved aside as `.task-restore-*` files beside them, journaled under the temp
-directory: the next restore puts them back, or drops them where the name has
-been filled since, and no save ever includes them. Windows restores no
-symlinks at all (an entry holding one misses there).
+run among the restored files, and so does `--import-cache`.
+
+On Unix, Task writes each regular file to a temporary `.task-restore-*` file
+in the destination directory. Where the filesystem supports atomic exchange
+(ext4, XFS, Btrfs, tmpfs and APFS), readers see either the complete original
+or the complete replacement. Otherwise Task moves the original aside first,
+leaving a gap before a no-replace rename or hard link publishes the file.
+If neither is available, Task copies the file in place, so readers can see
+partial writes. Windows writes in place and treats entries with symlinks as
+cache misses.
+
+If the process is killed, the next restore uses a journal under the temp
+directory to find originals saved beside their replacements as
+`.task-restore-*` files. It puts each original back if the name is free or
+the journal identifies an unchanged, uncommitted replacement. Otherwise it
+keeps both files and warns, unless the restore was already committed, in
+which case it drops the displaced original. Cache saves exclude these files.
 
 These checks hold against what a cache entry holds, not against other
 processes changing the project concurrently: a link resolved before the

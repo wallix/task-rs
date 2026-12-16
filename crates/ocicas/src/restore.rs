@@ -11,12 +11,27 @@
 //! displaced, never truncated or chmodded), and modes lose setuid, setgid and
 //! sticky.
 //!
+//! On Unix, stage each regular file beside its destination. What a reader
+//! (such as another task calling `dlopen`) sees depends on the filesystem.
+//!
+//! - An atomic exchange (`renameat2` with `RENAME_EXCHANGE` on Linux,
+//!   `renameatx_np` with `RENAME_SWAP` on macOS) keeps the complete old or
+//!   new file visible throughout replacement, undo and recovery.
+//! - Without exchange, move the original aside first. A no-replace rename
+//!   or hard link publishes the complete file after a gap.
+//! - If neither operation is available, copy the staged file in place.
+//!   Non-Unix systems write directly without staging. Both paths expose
+//!   partial writes and can leave an incomplete file beside the original
+//!   if the restore is killed.
+//!
 //! A journaled restore syncs the displacement record before moving each
-//! original. Where supported, it flushes the affected directories before
-//! marking the restore committed so a power loss cannot leave the mark
-//! without the renames. Syncing every restored file would slow large
-//! restores, so file contents can be incomplete after a power loss, just
-//! as for files a build has just written.
+//! original. On Unix it then syncs the staged replacement before the move
+//! and any in-place copy after writing it. Where supported, it flushes
+//! the affected directories before marking the restore committed so a
+//! power loss cannot leave the mark without the renames. To avoid a sync
+//! per file on large restores, files published directly at free names
+//! can remain unflushed and incomplete after a power loss, just like
+//! files a build has just written.
 //!
 //! Neither the entry count nor the total size is bounded here: a legitimate
 //! set can be arbitrarily large, so a restore can fill the disk up to the
@@ -263,6 +278,9 @@ pub struct Tree {
     dirs: Vec<(Vec<String>, u32)>,
     /// What this restore wrote, for [`Written::undo`].
     written: Written,
+    /// Skip further exchange attempts on devices that rejected one.
+    #[cfg(unix)]
+    no_exchange: BTreeSet<u64>,
 }
 
 /// The device and inode of a file, telling the file a restore created from one
@@ -302,14 +320,27 @@ fn leaf_id(dir: &File, leaf: &Path) -> Result<Option<Id>> {
 pub(crate) struct Owned {
     parts: Vec<String>,
     id: Id,
+    /// Index of the displaced original in [`Written::asides`].
+    replaced: Option<usize>,
 }
 
 /// An original the restore moved aside to make room for an entry: `parts`,
 /// now named `aside` in the same directory.
+///
+/// The `staged` field identifies the new file by device and inode. Before
+/// an exchange, `aside` names that file. Afterward it names the original.
+/// If exchange is unsupported, the fallback move adds a plain record for
+/// the same entry. [`recover`] handles each record independently.
+///
+/// Older readers treat exchange records as ordinary moves and ignore
+/// standalone [`Staged`] records. If the restore stopped before the exchange
+/// with the original still in place, they keep both files and warn.
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
 struct Aside {
     parts: Vec<String>,
     aside: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    staged: Option<(u64, u64)>,
     /// The original's identity, so only it is dropped on commit.
     #[serde(skip)]
     id: Id,
@@ -323,6 +354,14 @@ struct Aside {
 struct Wrote {
     wrote: Vec<String>,
     stamp: Stamp,
+}
+
+/// Temporary path and file identity. After a crash, [`recover`] removes
+/// the temporary only if its device and inode still match.
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+struct Staged {
+    staged: Vec<String>,
+    id: (u64, u64),
 }
 
 /// Device, inode, size, and modification and change times of a name, not
@@ -350,6 +389,28 @@ fn stamp(dir: &File, leaf: &Path) -> Result<Option<Stamp>> {
 #[cfg(not(unix))]
 fn stamp(_dir: &File, _leaf: &Path) -> Result<Option<Stamp>> {
     Ok(None)
+}
+
+/// The stamp of the open file `md` describes.
+#[cfg(unix)]
+fn stamp_of(md: &std::fs::Metadata) -> Stamp {
+    use std::os::unix::fs::MetadataExt;
+    (
+        md.dev(),
+        md.ino(),
+        md.size(),
+        md.mtime(),
+        md.mtime_nsec(),
+        md.ctime(),
+        md.ctime_nsec(),
+    )
+}
+
+/// Check identity, size and modification time. A rename can change ctime,
+/// so ignore it. A same-size edit within one tick of a coarse modification
+/// clock can go undetected.
+fn unwritten(was: &Stamp, now: &Stamp) -> bool {
+    (was.0, was.1, was.2, was.3, was.4) == (now.0, now.1, now.2, now.3, now.4)
 }
 
 /// A record, under the temp dir, of the originals a restore moved aside, so
@@ -431,6 +492,17 @@ impl Journal {
         Ok(())
     }
 
+    /// Record a new temporary without a separate sync. A power loss can
+    /// leave a uniquely named file behind, as can a kill between creation
+    /// and this record while the file is empty. The next [`Journal::record`]
+    /// syncs this record before the restore syncs the staged file.
+    #[cfg(unix)]
+    fn staged(&mut self, staged: &Staged) -> Result<()> {
+        use std::io::Write as _;
+        writeln!(self.file, "{}", serde_json::to_string(staged)?)?;
+        Ok(())
+    }
+
     /// Marks the restore as kept, before its originals are dropped: from here
     /// a recovery keeps the restored entries rather than putting originals
     /// back over them. Durable (synced) before it returns.
@@ -472,10 +544,10 @@ pub mod testing {
 /// A restore that never reached its commit was never verified. Each original
 /// it moved aside goes back where its name is free, and over the occupant
 /// only when the journal shows the occupant is still exactly what the
-/// restore wrote there. Anything else holding the name (an edit since, a
-/// replacement, a directory) is never deleted: both are kept, the original
-/// renamed `.task-restore-original-<name>-<random>` beside it, and the caller
-/// is told both paths.
+/// restore wrote there. Exchange the names where supported to avoid a
+/// gap. For an edit, replacement or directory, keep both and report both
+/// paths. Try to name the original `.task-restore-original-<name>-<random>`
+/// beside the entry. Remove a temporary only if its identity still matches.
 ///
 /// A restore cut short while committing was verified: its originals go back
 /// only where their names are free, and are dropped elsewhere. Either way the
@@ -513,12 +585,15 @@ pub fn recover(journal_dir: &Path) -> Vec<String> {
         {
             let mut asides = Vec::new();
             let mut wrote: Vec<Wrote> = Vec::new();
+            let mut staged: Vec<Staged> = Vec::new();
             let mut committed = false;
             for line in lines.map_while(|l| l.ok()) {
                 if let Ok(aside) = serde_json::from_str::<Aside>(&line) {
                     asides.push(aside);
                 } else if let Ok(w) = serde_json::from_str::<Wrote>(&line) {
                     wrote.push(w);
+                } else if let Ok(s) = serde_json::from_str::<Staged>(&line) {
+                    staged.push(s);
                 } else if serde_json::from_str::<String>(&line).is_ok_and(|m| m == COMMIT_MARK) {
                     committed = true;
                 }
@@ -527,65 +602,191 @@ pub fn recover(journal_dir: &Path) -> Vec<String> {
                 let name = aside.parts.join("/");
                 let r = in_parent(&root, &aside.parts, |parent, leaf| {
                     let original = Path::new(&aside.aside);
+                    // None for an unknown file. For a recorded file,
+                    // report whether its size and mtime still match.
+                    let wrote_at = |at: &Path| -> Result<Option<bool>> {
+                        let Some(now) = stamp(parent, at)? else {
+                            return Ok(None);
+                        };
+                        let mut same = wrote
+                            .iter()
+                            .filter(|w| {
+                                w.wrote == aside.parts && w.stamp.0 == now.0 && w.stamp.1 == now.1
+                            })
+                            .peekable();
+                        Ok(same
+                            .peek()
+                            .is_some()
+                            .then(|| same.any(|w| unwritten(&w.stamp, &now))))
+                    };
+                    // A kill between link and unlink leaves two names
+                    // for the same file.
+                    let same = |a: &Path, b: &Path| -> Result<bool> {
+                        let id = leaf_id(parent, a)?.flatten();
+                        Ok(id.is_some() && id == leaf_id(parent, b)?.flatten())
+                    };
+                    // Resume an interrupted rollback. Remove an unchanged
+                    // restore entry so the original can go back below.
+                    // Otherwise put the file back or report where it remains.
+                    let off = off_name(original);
+                    if leaf_type(parent, &off)?.is_some() {
+                        if same(&off, leaf)? {
+                            capfs::remove_file(parent, &off)?;
+                        } else if wrote_at(&off)? == Some(true) {
+                            capfs::remove_file(parent, &off)?;
+                            if leaf_type(parent, original)?.is_none() {
+                                done.push(format!(
+                                    "put back {name:?} after an interrupted restore"
+                                ));
+                            }
+                        } else if let Err(e) = no_replace_move(parent, &off, leaf) {
+                            let kept = keep_as(parent, &off, "moved", leaf);
+                            let mut kept_parts = aside.parts.clone();
+                            if let Some(last) = kept_parts.last_mut() {
+                                *last = kept;
+                            }
+                            done.push(format!(
+                                "WARNING: an interrupted restore moved a file off {name:?} and \
+                                 could not move it back ({e}); it is kept at {:?}",
+                                kept_parts.join("/")
+                            ));
+                        }
+                    }
+                    // If the exchange never ran, the staged file still
+                    // has its temporary name. Commit flushes the exchange
+                    // before its mark. Leave the destination alone.
+                    if let Some(new) = aside.staged
+                        && leaf_id(parent, original)? == Some(Some(new))
+                    {
+                        // An interrupted undo or recovery can also leave
+                        // the new file here. Preserve any edits made while
+                        // it was visible at the destination.
+                        let mut published = wrote
+                            .iter()
+                            .filter(|w| w.wrote == aside.parts && (w.stamp.0, w.stamp.1) == new)
+                            .peekable();
+                        if published.peek().is_some()
+                            && let Some(now) = stamp(parent, original)?
+                            && !published.any(|w| unwritten(&w.stamp, &now))
+                        {
+                            let kept = keep_as(parent, original, "edited", leaf);
+                            let mut kept_parts = aside.parts.clone();
+                            if let Some(last) = kept_parts.last_mut() {
+                                *last = kept;
+                            }
+                            done.push(format!(
+                                "WARNING: {name:?} was edited after an interrupted restore; the \
+                                 original is back, and the edited file kept at {:?}",
+                                kept_parts.join("/")
+                            ));
+                            return Ok(());
+                        }
+                        return Ok(capfs::remove_file(parent, original)?);
+                    }
                     if leaf_type(parent, original)?.is_none() {
                         return Ok(());
                     }
-                    match leaf_type(parent, leaf)? {
+                    if same(original, leaf)? {
+                        capfs::remove_file(parent, original)?;
+                        done.push(format!("put back {name:?} after an interrupted restore"));
+                        return Ok(());
+                    }
+                    // An interrupted recovery may already have exchanged
+                    // the original back, leaving the restored entry here.
+                    if aside.staged.is_none() {
+                        match wrote_at(original)? {
+                            Some(true) => {
+                                capfs::remove_file(parent, original)?;
+                                done.push(format!(
+                                    "put back {name:?} after an interrupted restore"
+                                ));
+                                return Ok(());
+                            }
+                            Some(false) => {
+                                let kept = keep_as(parent, original, "edited", leaf);
+                                let mut kept_parts = aside.parts.clone();
+                                if let Some(last) = kept_parts.last_mut() {
+                                    *last = kept;
+                                }
+                                done.push(format!(
+                                    "WARNING: {name:?} was edited after an interrupted \
+                                     restore; the original is back, and the edited file kept \
+                                     at {:?}",
+                                    kept_parts.join("/")
+                                ));
+                                return Ok(());
+                            }
+                            None => {}
+                        }
+                    }
+                    // Only roll back a file matching the full journal stamp.
+                    let unverified = match leaf_type(parent, leaf)? {
                         None => {
                             no_replace_move(parent, original, leaf)?;
                             done.push(format!("put back {name:?} after an interrupted restore"));
+                            return Ok(());
                         }
                         Some(_) if committed => {
                             capfs::remove_file(parent, original)?;
                             done.push(format!(
                                 "dropped the original of {name:?} left by an interrupted restore"
                             ));
+                            return Ok(());
                         }
-                        Some(t)
-                            if !t.is_dir()
-                                && stamp(parent, leaf)?.is_some_and(|now| {
-                                    wrote
-                                        .iter()
-                                        .any(|w| w.wrote == aside.parts && w.stamp == now)
-                                }) =>
-                        {
-                            // Still exactly what the unverified restore wrote.
-                            capfs::remove_file(parent, leaf)?;
-                            no_replace_move(parent, original, leaf)?;
-                            done.push(format!(
-                                "put back {name:?} over the unverified entry of an interrupted \
-                                 restore"
-                            ));
-                        }
-                        Some(_) => {
-                            // Changed since, or not provably the restore's:
-                            // keep both, under a name that says what it is.
-                            let leaf_name = leaf.to_string_lossy();
-                            let kept = format!(
-                                "{ASIDE_PREFIX}original-{leaf_name}-{}",
-                                aside_name().trim_start_matches(ASIDE_PREFIX)
-                            );
-                            let kept_at = match no_replace_move(parent, original, Path::new(&kept))
-                            {
-                                Ok(()) => kept,
-                                // Too long a name, say: it stays where it is.
-                                Err(_) => aside.aside.clone(),
-                            };
-                            let mut kept_parts = aside.parts.clone();
-                            if let Some(last) = kept_parts.last_mut() {
-                                last.clone_from(&kept_at);
-                            }
-                            done.push(format!(
-                                "WARNING: {name:?} changed after an interrupted restore and is \
-                                 kept; the original it replaced is at {:?}",
-                                kept_parts.join("/")
-                            ));
-                        }
+                        Some(t) if t.is_dir() => None,
+                        Some(_) => stamp(parent, leaf)?.filter(|now| {
+                            wrote
+                                .iter()
+                                .any(|w| w.wrote == aside.parts && w.stamp == *now)
+                        }),
+                    };
+                    if let Some(now) = unverified
+                        && replace_back(parent, leaf, original, Some((now.0, now.1)), Some(&now))?
+                    {
+                        done.push(format!(
+                            "put back {name:?} over the unverified entry of an interrupted restore"
+                        ));
+                        return Ok(());
                     }
+                    // Keep both if we cannot verify the current entry.
+                    let kept_at = keep_as(parent, original, "original", leaf);
+                    let mut kept_parts = aside.parts.clone();
+                    if let Some(last) = kept_parts.last_mut() {
+                        last.clone_from(&kept_at);
+                    }
+                    done.push(format!(
+                        "WARNING: {name:?} changed after an interrupted restore and is kept; the \
+                         original it replaced is at {:?}",
+                        kept_parts.join("/")
+                    ));
                     Ok(())
                 });
                 if let Err(e) = r {
                     done.push(format!("could not clean up {name:?}: {e}"));
+                }
+            }
+            // Handle originals first. Only the exchange logic above can
+            // decide whether a staged name holds an original or an edit.
+            let settled: BTreeSet<Vec<String>> = asides
+                .iter()
+                .filter(|a| a.staged.is_some())
+                .map(|a| {
+                    let mut at = a.parts.clone();
+                    if let Some(last) = at.last_mut() {
+                        last.clone_from(&a.aside);
+                    }
+                    at
+                })
+                .collect();
+            for s in staged {
+                if settled.contains(&s.staged) {
+                    continue;
+                }
+                let r = in_parent(&root, &s.staged, |parent, leaf| {
+                    remove_if(parent, leaf, Some(s.id))
+                });
+                if let Err(e) = r {
+                    done.push(format!("could not clean up {:?}: {e}", s.staged.join("/")));
                 }
             }
             // Keep the journal for another recovery if the renames
@@ -601,6 +802,21 @@ pub fn recover(journal_dir: &Path) -> Vec<String> {
         let _ = std::fs::remove_file(&path);
     }
     done
+}
+
+/// Keep `aside` beside `leaf` as `.task-restore-<what>-<leaf>-<random>`.
+/// Return its actual name, falling back to `aside` if the rename fails
+/// (for example, if the new name is too long).
+fn keep_as(dir: &File, aside: &Path, what: &str, leaf: &Path) -> String {
+    let kept = format!(
+        "{ASIDE_PREFIX}{what}-{}-{}",
+        leaf.to_string_lossy(),
+        aside_name().trim_start_matches(ASIDE_PREFIX)
+    );
+    match no_replace_move(dir, aside, Path::new(&kept)) {
+        Ok(()) => kept,
+        Err(_) => aside.to_string_lossy().into_owned(),
+    }
 }
 
 /// Whether `name` is one a restore gives an original it moves aside.
@@ -622,7 +838,10 @@ fn no_replace_move(dir: &File, from: &Path, to: &Path) -> Result<()> {
         Err(e) => return Err(e.into()),
     }
     match link_new(dir, from, to) {
-        Ok(()) => Ok(capfs::remove_file(dir, from)?),
+        Ok(()) => {
+            hook("linked");
+            Ok(capfs::remove_file(dir, from)?)
+        }
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Err(taken()),
         Err(_) => {
             if leaf_type(dir, to)?.is_some() {
@@ -663,15 +882,25 @@ fn rename_new(dir: &File, from: &Path, to: &Path) -> std::io::Result<bool> {
     if tests::NO_RENAME_FLAGS.with(|f| f.get()) {
         return Ok(false);
     }
-    rename_noreplace(dir, from, to)
+    rename_with(dir, from, to, false)
 }
 
-/// Use rustix for the rename flags that cap-primitives lacks, namely
-/// `RENAME_NOREPLACE` on Linux (`renameat2`) and `RENAME_EXCL` on macOS
-/// (`renameatx_np`). Require single components to confine the rename to
-/// `dir`. Neither name follows a symlink.
+/// Atomically exchange two existing names in `dir`, keeping both visible.
+/// Return `false` without changes if the platform or filesystem lacks
+/// exchange support.
+fn exchange(dir: &File, a: &Path, b: &Path) -> std::io::Result<bool> {
+    #[cfg(test)]
+    if tests::NO_RENAME_FLAGS.with(|f| f.get()) {
+        return Ok(false);
+    }
+    rename_with(dir, a, b, true)
+}
+
+/// Use rustix for the rename flags that cap-primitives lacks (`renameat2`
+/// on Linux, `renameatx_np` on macOS). Both names must be single components
+/// to stay within `dir`. The rename follows no symlinks.
 #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
-fn rename_noreplace(dir: &File, from: &Path, to: &Path) -> std::io::Result<bool> {
+fn rename_with(dir: &File, from: &Path, to: &Path, swap: bool) -> std::io::Result<bool> {
     use rustix::fs::RenameFlags;
     use rustix::io::Errno;
     for name in [from, to] {
@@ -687,7 +916,12 @@ fn rename_noreplace(dir: &File, from: &Path, to: &Path) -> std::io::Result<bool>
             ));
         }
     }
-    match rustix::fs::renameat_with(dir, from, dir, to, RenameFlags::NOREPLACE) {
+    let flags = if swap {
+        RenameFlags::EXCHANGE
+    } else {
+        RenameFlags::NOREPLACE
+    };
+    match rustix::fs::renameat_with(dir, from, dir, to, flags) {
         Ok(()) => Ok(true),
         // How a kernel or a filesystem without the flag answers.
         Err(e) if e == Errno::INVAL || e == Errno::NOSYS || e == Errno::NOTSUP => Ok(false),
@@ -696,8 +930,99 @@ fn rename_noreplace(dir: &File, from: &Path, to: &Path) -> std::io::Result<bool>
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple")))]
-fn rename_noreplace(_dir: &File, _from: &Path, _to: &Path) -> std::io::Result<bool> {
+fn rename_with(_dir: &File, _from: &Path, _to: &Path, _swap: bool) -> std::io::Result<bool> {
     Ok(false)
+}
+
+/// Put `original` back at `leaf`. Exchange the names to avoid a gap.
+/// If exchange is unavailable, move `leaf` aside first. Under the temporary
+/// name, check the displaced file or link against `wrote` and any supplied
+/// `stamp` before deleting it. On a mismatch, restore the previous names
+/// and return `false`.
+fn replace_back(
+    dir: &File,
+    leaf: &Path,
+    original: &Path,
+    wrote: Id,
+    stamp: Option<&Stamp>,
+) -> Result<bool> {
+    hook("putting back");
+    let is_wrote = |name: &Path| -> Result<bool> {
+        Ok(leaf_id(dir, name)? == Some(wrote)
+            && match stamp {
+                Some(was) => self::stamp(dir, name)?.is_some_and(|now| unwritten(was, &now)),
+                None => true,
+            })
+    };
+    if !exchange(dir, leaf, original)? {
+        let off = off_name(original);
+        let off = off.as_path();
+        move_off(dir, leaf, off)?;
+        hook("moved off");
+        // Put a replacement or edit back. If another writer has taken
+        // the name again, report where the file remains.
+        let moved_back = || {
+            no_replace_move(dir, off, leaf).map_err(|_| {
+                Error::format(format!(
+                    "{} was replaced meanwhile and is now named {}",
+                    leaf.display(),
+                    off.display()
+                ))
+            })
+        };
+        match is_wrote(off) {
+            Ok(true) => {}
+            Ok(false) => return moved_back().map(|()| false),
+            Err(e) => return moved_back().and(Err(e)),
+        }
+        let put = no_replace_move(dir, original, leaf);
+        hook("put back");
+        capfs::remove_file(dir, off).map_err(|e| {
+            Error::format(format!(
+                "could not remove {}, the entry moved off {}: {e}",
+                off.display(),
+                leaf.display()
+            ))
+        })?;
+        return put.map(|()| true).map_err(|_| {
+            Error::format(format!(
+                "{} is taken: its original stays as {}",
+                leaf.display(),
+                original.display()
+            ))
+        });
+    }
+    hook("swapped back");
+    // `original` now names what `leaf` did.
+    if is_wrote(original)? {
+        capfs::remove_file(dir, original)?;
+        return Ok(true);
+    }
+    // Reverse the exchange to preserve a replacement or edit.
+    if exchange(dir, leaf, original)? {
+        return Ok(false);
+    }
+    Err(Error::format(format!(
+        "{} was replaced meanwhile and is now named {}",
+        leaf.display(),
+        original.display()
+    )))
+}
+
+/// Derive the temporary name for [`replace_back`] from the random name of
+/// `original` so [`recover`] can find it after a kill.
+fn off_name(original: &Path) -> PathBuf {
+    let mut off = original.as_os_str().to_owned();
+    off.push("-off");
+    PathBuf::from(off)
+}
+
+/// Remove `leaf` only if its identity still matches `id`.
+fn remove_if(dir: &File, leaf: &Path, id: Id) -> Result<()> {
+    if id.is_some() && leaf_id(dir, leaf)? == Some(id) {
+        capfs::remove_file(dir, leaf)?;
+    }
+    Ok(())
 }
 
 /// Flush renames in `dir` where the filesystem supports directory sync.
@@ -796,8 +1121,9 @@ impl Written {
     }
 
     /// Take the restore back: remove what it created (only if each name still
-    /// holds what it created there, and directories only once empty), then
-    /// put back the originals it moved aside. Through the same confined walk;
+    /// holds what it created there, and directories only once empty), and
+    /// put back the originals. Where supported, exchange each original with
+    /// its replacement to keep the name visible. The same confined walk runs
     /// best-effort past the first failure, which is returned.
     pub fn undo(self) -> Result<()> {
         let root = capfs::open_ambient_dir(&self.base, cap_primitives::ambient_authority())?;
@@ -809,13 +1135,26 @@ impl Written {
                 first = Some(e);
             }
         };
+        let mut back = vec![false; self.asides.len()];
         for owned in self.leaves.iter().rev() {
-            note(remove_owned(&root, owned, false));
+            let swapped = match owned.replaced.and_then(|at| self.asides.get(at)) {
+                Some(aside) => swap_back(&root, owned, aside),
+                None => Ok(false),
+            };
+            match swapped {
+                Ok(true) => {
+                    if let Some(done) = owned.replaced.and_then(|at| back.get_mut(at)) {
+                        *done = true;
+                    }
+                }
+                Ok(false) => note(remove_owned(&root, owned, false)),
+                Err(e) => note(Err(e)),
+            }
         }
         for owned in self.dirs.iter().rev() {
             note(remove_owned(&root, owned, true));
         }
-        for aside in self.asides.iter().rev() {
+        for (aside, _) in self.asides.iter().zip(&back).rev().filter(|(_, b)| !**b) {
             note(put_back(&root, aside));
         }
         // Keep the journal until undo and the directory flush both succeed.
@@ -953,6 +1292,20 @@ fn remove_owned(root: &File, owned: &Owned, dir: bool) -> Result<()> {
     })
 }
 
+/// Restore `aside` if its name still exists and `owned` still holds the
+/// destination. Return `false` if either check fails.
+fn swap_back(root: &File, owned: &Owned, aside: &Aside) -> Result<bool> {
+    let mut done = false;
+    in_parent(root, &aside.parts, |parent, leaf| {
+        let original = Path::new(&aside.aside);
+        if leaf_id(parent, leaf)? == Some(owned.id) && leaf_type(parent, original)?.is_some() {
+            done = replace_back(parent, leaf, original, owned.id, None)?;
+        }
+        Ok(())
+    })?;
+    Ok(done)
+}
+
 /// Move an original back to its name, never replacing what holds it now.
 fn put_back(root: &File, aside: &Aside) -> Result<()> {
     in_parent(root, &aside.parts, |parent, leaf| {
@@ -969,6 +1322,10 @@ fn put_back(root: &File, aside: &Aside) -> Result<()> {
 /// A name for an original moved aside: unpredictable, so nothing can be
 /// planted at it, and short, so it fits whatever the original's length.
 fn aside_name() -> String {
+    #[cfg(test)]
+    if let Some(name) = tests::NEXT_NAME.with(|n| n.borrow_mut().take()) {
+        return name;
+    }
     static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let random = std::hash::BuildHasher::hash_one(
         &std::collections::hash_map::RandomState::new(),
@@ -1164,6 +1521,8 @@ impl Tree {
                 base: base.to_path_buf(),
                 ..Written::default()
             },
+            #[cfg(unix)]
+            no_exchange: BTreeSet::new(),
         })
     }
 
@@ -1184,7 +1543,16 @@ impl Tree {
     /// Move the file or link `leaf` names in `parent` aside, so the entry
     /// written next gets a fresh inode and the original can be put back. A
     /// directory there is an error: the entry cannot replace it.
-    fn move_aside(&mut self, parent: &File, leaf: &Path, parts: &[String]) -> Result<bool> {
+    ///
+    /// For a journaled move, sync `staged` after recording the move and
+    /// before renaming the original.
+    fn move_aside(
+        &mut self,
+        parent: &File,
+        leaf: &Path,
+        parts: &[String],
+        staged: Option<&File>,
+    ) -> Result<bool> {
         match leaf_type(parent, leaf)? {
             None => Ok(false),
             Some(t) if t.is_dir() => Err(dir_in_the_way(parts)),
@@ -1192,11 +1560,15 @@ impl Tree {
                 let aside = Aside {
                     parts: parts.to_vec(),
                     aside: aside_name(),
+                    staged: None,
                     id: None,
                 };
                 // Journaled first: a crash after the move still finds it.
                 if let Some(j) = &mut self.written.journal {
                     j.record(&aside)?;
+                    if let Some(staged) = staged {
+                        staged.sync_all()?;
+                    }
                 }
                 // A single rename moves even a file that arrived after
                 // the check. Linking then unlinking could delete it.
@@ -1229,10 +1601,21 @@ impl Tree {
         }
     }
 
-    /// Journals what was written at `parts`, which displaced an original.
-    fn journal_wrote(&mut self, parent: &File, leaf: &Path, parts: &[String]) -> Result<()> {
+    /// Record the file or link that displaced an original at `parts`.
+    /// Skip a replacement or detectable edit since staging so recovery
+    /// cannot mistake it for the restore's own write.
+    fn journal_wrote(
+        &mut self,
+        parent: &File,
+        leaf: &Path,
+        parts: &[String],
+        id: Id,
+        staged: Option<&Stamp>,
+    ) -> Result<()> {
         if let Some(j) = &mut self.written.journal
             && let Some(stamp) = stamp(parent, leaf)?
+            && Some((stamp.0, stamp.1)) == id
+            && staged.is_none_or(|was| unwritten(was, &stamp))
         {
             j.wrote(&Wrote {
                 wrote: parts.to_vec(),
@@ -1263,11 +1646,12 @@ impl Tree {
     pub fn dir(&mut self, parts: &[String], mode: u32) -> Result<()> {
         let (parent, leaf) = self.parent(parts, true)?;
         if !leaf_type(&parent, &leaf)?.is_some_and(|t| t.is_dir()) {
-            self.move_aside(&parent, &leaf, parts)?;
+            self.move_aside(&parent, &leaf, parts, None)?;
             capfs::create_dir(&parent, &leaf, &capfs::DirOptions::new())?;
             self.written.dirs.push(Owned {
                 parts: parts.to_vec(),
                 id: leaf_id(&parent, &leaf)?.flatten(),
+                replaced: None,
             });
         }
         self.dirs.push((parts.to_vec(), mode & MODE_MASK));
@@ -1296,14 +1680,16 @@ impl Tree {
         {
             return Ok(());
         }
-        let displaced = self.move_aside(&parent, &leaf, parts)?;
+        let displaced = self.move_aside(&parent, &leaf, parts, None)?;
         make_symlink(target, &parent, &leaf, &self.base, parts)?;
+        let id = leaf_id(&parent, &leaf)?.flatten();
         self.written.leaves.push(Owned {
             parts: parts.to_vec(),
-            id: leaf_id(&parent, &leaf)?.flatten(),
+            id,
+            replaced: None,
         });
         if displaced {
-            self.journal_wrote(&parent, &leaf, parts)?;
+            self.journal_wrote(&parent, &leaf, parts, id, None)?;
         }
         Ok(())
     }
@@ -1327,19 +1713,95 @@ impl Tree {
 
     /// Restore regular-file entry `parts` as a fresh inode holding `data`,
     /// which must not run past `size` bytes, with permission bits `mode`.
+    ///
+    /// On Unix, stage the complete file beside its destination. The module
+    /// docs describe when readers can see a gap or a partial copy.
     pub fn file(&mut self, parts: &[String], mode: u32, size: u64, data: impl Read) -> Result<()> {
         let (parent, leaf) = self.parent(parts, true)?;
-        let displaced = self.move_aside(&parent, &leaf, parts)?;
+        if leaf_type(&parent, &leaf)?.is_some_and(|t| t.is_dir()) {
+            return Err(dir_in_the_way(parts));
+        }
+        self.write_file(&parent, &leaf, parts, mode, size, data)
+    }
+
+    #[cfg(unix)]
+    fn write_file(
+        &mut self,
+        parent: &File,
+        leaf: &Path,
+        parts: &[String],
+        mode: u32,
+        size: u64,
+        data: impl Read,
+    ) -> Result<()> {
+        use capfs::OpenOptionsExt;
+        let name = aside_name();
+        let staged = Path::new(&name);
+        // Keep the file private until the write completes. `create_new`
+        // leaves any existing entry untouched, including a symlink.
+        let mut out = capfs::open(
+            parent,
+            staged,
+            capfs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .mode(0o600),
+        )?;
+        let id = match out.metadata() {
+            Ok(md) => id_of(&md),
+            Err(e) => {
+                // Best-effort cleanup of the fresh random name. Report
+                // the metadata error even if removal fails.
+                let _ = capfs::remove_file(parent, staged);
+                return Err(e.into());
+            }
+        };
+        let placed = self
+            .journal_staged(parts, &name, id)
+            .and_then(|()| {
+                let written = std::io::copy(&mut data.take(size.saturating_add(1)), &mut out)?;
+                if written > size {
+                    return Err(Error::format(format!(
+                        "entry {:?} is larger than its declared {size} bytes",
+                        parts.join("/")
+                    )));
+                }
+                Ok(set_mode(&out, mode & MODE_MASK)?)
+            })
+            .and_then(|()| self.place(parent, leaf, &name, parts, &out, id));
+        if placed.is_err() {
+            // The staged name may now hold the original. Remove only our
+            // file and preserve the error that prevented publication.
+            let _ = remove_if(parent, staged, id);
+        }
+        placed
+    }
+
+    /// On non-Unix systems, move the original aside and write in place.
+    #[cfg(not(unix))]
+    fn write_file(
+        &mut self,
+        parent: &File,
+        leaf: &Path,
+        parts: &[String],
+        mode: u32,
+        size: u64,
+        data: impl Read,
+    ) -> Result<()> {
+        let displaced = self.move_aside(parent, leaf, parts, None)?;
         // `create_new` fails on anything at `leaf`, a symlink included, so the
         // file is never opened through a link swapped in meanwhile.
         let mut out = capfs::open(
-            &parent,
-            &leaf,
+            parent,
+            leaf,
             capfs::OpenOptions::new().write(true).create_new(true),
         )?;
+        let id = id_of(&out.metadata()?);
         self.written.leaves.push(Owned {
             parts: parts.to_vec(),
-            id: id_of(&out.metadata()?),
+            id,
+            replaced: None,
         });
         let written = std::io::copy(&mut data.take(size.saturating_add(1)), &mut out)?;
         if written > size {
@@ -1351,9 +1813,230 @@ impl Tree {
         set_mode(&out, mode & MODE_MASK)?;
         drop(out);
         if displaced {
-            self.journal_wrote(&parent, &leaf, parts)?;
+            self.journal_wrote(parent, leaf, parts, id, None)?;
         }
         Ok(())
+    }
+
+    /// Journal the identity and path of the temporary created beside `parts`.
+    #[cfg(unix)]
+    fn journal_staged(&mut self, parts: &[String], name: &str, id: Id) -> Result<()> {
+        if let (Some(j), Some(id)) = (&mut self.written.journal, id) {
+            let mut staged = parts.to_vec();
+            if let Some(last) = staged.last_mut() {
+                name.clone_into(last);
+            }
+            j.staged(&Staged { staged, id })?;
+        }
+        Ok(())
+    }
+
+    /// Publish the complete staged file at `leaf`. Claim a free name
+    /// exclusively or save the file or link there for [`Written::undo`]
+    /// and [`recover`].
+    #[cfg(unix)]
+    fn place(
+        &mut self,
+        parent: &File,
+        leaf: &Path,
+        staged: &str,
+        parts: &[String],
+        out: &File,
+        id: Id,
+    ) -> Result<()> {
+        hook("staged");
+        match leaf_type(parent, leaf)? {
+            None => self
+                .publish(parent, leaf, Path::new(staged), parts, out, id, None)
+                .map(|_| ()),
+            Some(t) if t.is_dir() => Err(dir_in_the_way(parts)),
+            Some(_) => self.displace(parent, leaf, staged, parts, out, id),
+        }
+    }
+
+    /// Exchange `staged` with the file or link at `leaf` so the destination
+    /// stays visible and the old entry survives under the staged name.
+    /// Without exchange support, move the original aside first, leaving
+    /// a gap until publication.
+    ///
+    /// For journaled restores, sync the record and then the file before
+    /// the exchange. After a power loss, [`recover`] can identify the
+    /// staged file on either side of the exchange.
+    #[cfg(unix)]
+    fn displace(
+        &mut self,
+        parent: &File,
+        leaf: &Path,
+        staged: &str,
+        parts: &[String],
+        out: &File,
+        id: Id,
+    ) -> Result<()> {
+        let staged_path = Path::new(staged);
+        // Capture the stamp before publication to detect later writes.
+        let whole = stamp(parent, staged_path)?;
+        let mut synced = false;
+        if let Some(new) = id
+            && !self.no_exchange.contains(&new.0)
+        {
+            let aside = Aside {
+                parts: parts.to_vec(),
+                aside: staged.to_string(),
+                staged: Some(new),
+                id: None,
+            };
+            if let Some(j) = &mut self.written.journal {
+                j.record(&aside)?;
+                out.sync_all()?;
+                synced = true;
+            }
+            hook("before the exchange");
+            let exchanged = match exchange(parent, staged_path, leaf) {
+                Ok(done) => done,
+                // The destination disappeared. Publish as new. The
+                // journaled exchange never happened, and publication
+                // removes the staged name.
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    return self
+                        .publish(parent, leaf, staged_path, parts, out, id, None)
+                        .map(|_| ());
+                }
+                Err(e) => return Err(e.into()),
+            };
+            if exchanged {
+                // Track both names for undo before any fallible operation.
+                let at = self.written.asides.len();
+                self.written.asides.push(aside);
+                self.written.leaves.push(Owned {
+                    parts: parts.to_vec(),
+                    id,
+                    replaced: Some(at),
+                });
+                hook("displaced");
+                // Commit may drop only the entry the exchange displaced.
+                let displaced = leaf_id(parent, staged_path)?.flatten();
+                if let Some(aside) = self.written.asides.last_mut() {
+                    aside.id = displaced;
+                }
+                if leaf_type(parent, staged_path)?.is_some_and(|t| t.is_dir()) {
+                    // A directory put there since the check: back it goes.
+                    if exchange(parent, staged_path, leaf)? {
+                        self.written.asides.pop();
+                        self.written.leaves.pop();
+                    }
+                    return Err(dir_in_the_way(parts));
+                }
+                return self.journal_wrote(parent, leaf, parts, id, whole.as_ref());
+            }
+            self.no_exchange.insert(new.0);
+        }
+        let at = if self.move_aside(parent, leaf, parts, (!synced).then_some(out))? {
+            self.written.asides.len().checked_sub(1)
+        } else {
+            None
+        };
+        let (published, copy) = self.publish(parent, leaf, staged_path, parts, out, id, at)?;
+        hook("displaced");
+        if at.is_some() {
+            // An in-place copy has its own inode and stamp.
+            let whole = copy.or(whole);
+            self.journal_wrote(parent, leaf, parts, published, whole.as_ref())?;
+        }
+        Ok(())
+    }
+
+    /// Claim the free name `leaf` for `out` and record it for undo. Return
+    /// the published file's identity and, for a copy, its final stamp.
+    ///
+    /// Try a no-replace rename, then a hard link. If neither is available,
+    /// create the destination exclusively and copy in place. Readers can
+    /// see the copy in progress, but a concurrent writer that claims the
+    /// name first keeps it.
+    #[cfg(unix)]
+    #[allow(clippy::too_many_arguments)]
+    fn publish(
+        &mut self,
+        parent: &File,
+        leaf: &Path,
+        staged: &Path,
+        parts: &[String],
+        mut out: &File,
+        id: Id,
+        replaced: Option<usize>,
+    ) -> Result<(Id, Option<Stamp>)> {
+        use capfs::OpenOptionsExt;
+        use std::io::Seek as _;
+        use std::os::unix::fs::PermissionsExt;
+        let taken = || {
+            Error::format(format!(
+                "entry {:?}: its name was taken meanwhile",
+                parts.join("/")
+            ))
+        };
+        let own = |tree: &mut Self, id| {
+            tree.written.leaves.push(Owned {
+                parts: parts.to_vec(),
+                id,
+                replaced,
+            });
+        };
+        match rename_new(parent, staged, leaf) {
+            Ok(true) => {
+                own(self, id);
+                return Ok((id, None));
+            }
+            Ok(false) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Err(taken()),
+            Err(e) => return Err(e.into()),
+        }
+        match link_new(parent, staged, leaf) {
+            Ok(()) => {
+                // Track the entry for undo even if unlinking the staged
+                // name fails.
+                own(self, id);
+                capfs::remove_file(parent, staged)?;
+                Ok((id, None))
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Err(taken()),
+            // Only unsupported or denied links allow an in-place copy.
+            Err(e)
+                if !matches!(
+                    e.kind(),
+                    std::io::ErrorKind::Unsupported | std::io::ErrorKind::PermissionDenied
+                ) =>
+            {
+                Err(e.into())
+            }
+            Err(_) => {
+                let mode = out.metadata()?.permissions().mode() & MODE_MASK;
+                // Exclusive creation also rejects a symlink at the destination.
+                let mut copy = capfs::open(
+                    parent,
+                    leaf,
+                    capfs::OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .mode(0o600),
+                )
+                .map_err(|e| match e.kind() {
+                    std::io::ErrorKind::AlreadyExists => taken(),
+                    _ => e.into(),
+                })?;
+                let copied = id_of(&copy.metadata()?);
+                own(self, copied);
+                hook("copying");
+                out.seek(std::io::SeekFrom::Start(0))?;
+                std::io::copy(&mut out, &mut copy)?;
+                set_mode(&copy, mode)?;
+                if replaced.is_some() && self.written.journal.is_some() {
+                    // The copy now occupies the original's name.
+                    copy.sync_all()?;
+                }
+                let whole = stamp_of(&copy.metadata()?);
+                remove_if(parent, staged, id)?;
+                Ok((copied, Some(whole)))
+            }
+        }
     }
 
     /// Returns what the restore wrote. Directory modes wait for
@@ -1423,6 +2106,7 @@ pub(crate) fn open_parent(
                     Ok(()) => created.push(Owned {
                         parts: parents.get(..=depth).unwrap_or_default().to_vec(),
                         id: leaf_id(&dir, part_path)?.flatten(),
+                        replaced: None,
                     }),
                     // Another writer made it since the check: theirs, and
                     // opened below like one found there, never through a link.
@@ -1615,7 +2299,7 @@ mod tests {
     use super::*;
 
     thread_local! {
-        /// Disable no-replace renames on this thread.
+        /// Disable no-replace renames and exchanges on this thread.
         pub(super) static NO_RENAME_FLAGS: std::cell::Cell<bool> =
             const { std::cell::Cell::new(false) };
         /// Simulate a filesystem without hard links on this thread.
@@ -1624,6 +2308,9 @@ mod tests {
         /// Fail directory flushes in this thread's `sync_parents` calls.
         pub(super) static FAIL_SYNC: std::cell::Cell<bool> =
             const { std::cell::Cell::new(false) };
+        /// Override this thread's next temporary or aside name.
+        pub(super) static NEXT_NAME: std::cell::RefCell<Option<String>> =
+            const { std::cell::RefCell::new(None) };
         /// Called at each [`hook`] point of this thread's restores.
         #[allow(clippy::type_complexity)]
         pub(super) static HOOK: std::cell::RefCell<Option<Box<dyn FnMut(&'static str)>>> =
@@ -2018,15 +2705,25 @@ mod tests {
         names
     }
 
-    /// Run `f` with native support, then without no-replace renames,
-    /// then without hard links either.
+    /// Probe the test filesystem for exchange support.
     #[cfg(unix)]
-    fn on_every_filesystem(f: impl Fn()) {
-        f();
+    fn exchanges() -> bool {
+        let base = tmp("probe");
+        std::fs::write(base.join("a"), b"a").unwrap();
+        std::fs::write(base.join("b"), b"b").unwrap();
+        let root = capfs::open_ambient_dir(&base, cap_primitives::ambient_authority()).unwrap();
+        exchange(&root, Path::new("a"), Path::new("b")).unwrap()
+    }
+
+    /// Run `f` with native exchange support, then with both rename flags
+    /// disabled, then with hard links disabled as well.
+    #[cfg(unix)]
+    fn on_every_filesystem(f: impl Fn(bool)) {
+        f(exchanges());
         for links in [true, false] {
             NO_RENAME_FLAGS.with(|n| n.set(true));
             NO_HARD_LINKS.with(|n| n.set(!links));
-            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(&f));
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(false)));
             NO_RENAME_FLAGS.with(|n| n.set(false));
             NO_HARD_LINKS.with(|n| n.set(false));
             if let Err(e) = r {
@@ -2062,6 +2759,14 @@ mod tests {
         }
     }
 
+    /// Edits `path` in place, as a writer holding the file would.
+    #[cfg(unix)]
+    fn append(path: &Path, data: &[u8]) {
+        use std::io::Write as _;
+        let mut f = std::fs::OpenOptions::new().append(true).open(path).unwrap();
+        f.write_all(data).unwrap();
+    }
+
     /// Leave the journal unlocked on disk as a killed restore would.
     #[cfg(unix)]
     fn abandon(tree: Tree) {
@@ -2069,11 +2774,444 @@ mod tests {
         drop(journal.map(|j| j.file));
     }
 
+    /// Call `check` halfway through the input and again at EOF.
+    #[cfg(unix)]
+    struct Midway<'a, F: FnMut()> {
+        data: &'a [u8],
+        at: usize,
+        check: F,
+    }
+
+    #[cfg(unix)]
+    impl<F: FnMut()> Read for Midway<'_, F> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let half = self.data.len() / 2;
+            if self.at == half || self.at == self.data.len() {
+                (self.check)();
+            }
+            let end = if self.at < half {
+                half
+            } else {
+                self.data.len()
+            };
+            let n = buf.len().min(end - self.at);
+            buf[..n].copy_from_slice(&self.data[self.at..self.at + n]);
+            self.at += n;
+            Ok(n)
+        }
+    }
+
+    /// The original stays visible throughout staging. Other hard links
+    /// to it retain the original contents after publication.
+    #[cfg(unix)]
+    #[test]
+    fn a_replaced_file_is_whole_while_its_entry_is_written() {
+        use std::os::unix::fs::PermissionsExt;
+        on_every_filesystem(|_| {
+            let base = tmp("whole");
+            let old = vec![b'o'; 100_000];
+            let new = vec![b'n'; 60_000];
+            std::fs::write(base.join("f"), &old).unwrap();
+            std::fs::hard_link(base.join("f"), base.join("other")).unwrap();
+            let mut checks = 0;
+            let mut tree = Tree::open(&base).unwrap();
+            tree.file(
+                &p("f"),
+                0o4755,
+                new.len() as u64,
+                Midway {
+                    data: &new,
+                    at: 0,
+                    check: || {
+                        assert_eq!(std::fs::read(base.join("f")).unwrap(), old);
+                        checks += 1;
+                    },
+                },
+            )
+            .unwrap();
+            assert_eq!(checks, 2);
+            assert_eq!(std::fs::read(base.join("f")).unwrap(), new);
+            let mode = std::fs::metadata(base.join("f")).unwrap().permissions();
+            assert_eq!(mode.mode() & 0o7777, 0o755);
+            tree.finish().commit().unwrap();
+            assert_eq!(std::fs::read(base.join("other")).unwrap(), old);
+            assert_eq!(names(&base), ["f", "other"]);
+        });
+    }
+
+    /// A new destination stays absent while the input is staged.
+    #[cfg(unix)]
+    #[test]
+    fn a_new_file_appears_whole() {
+        on_every_filesystem(|_| {
+            let base = tmp("appears");
+            let new = vec![b'n'; 60_000];
+            let mut tree = Tree::open(&base).unwrap();
+            tree.file(
+                &p("out/g"),
+                0o644,
+                new.len() as u64,
+                Midway {
+                    data: &new,
+                    at: 0,
+                    check: || assert!(!base.join("out/g").exists()),
+                },
+            )
+            .unwrap();
+            assert_eq!(std::fs::read(base.join("out/g")).unwrap(), new);
+            assert_eq!(names(&base.join("out")), ["g"]);
+            tree.finish().undo().unwrap();
+            assert!(!base.join("out").exists());
+        });
+    }
+
+    /// Undo exchanges the original back before deleting the replacement.
+    #[cfg(unix)]
+    #[test]
+    fn undo_exchanges_the_original_back() {
+        if !exchanges() {
+            return;
+        }
+        let base = tmp("undo-swap");
+        std::fs::write(base.join("f"), b"mine").unwrap();
+        let mut tree = Tree::open(&base).unwrap();
+        tree.file(&p("f"), 0o644, 6, &b"cached"[..]).unwrap();
+        let seen = std::rc::Rc::new(std::cell::Cell::new(0));
+        let (at, counted) = (base.clone(), seen.clone());
+        on_hook(move |point| {
+            if point == "swapped back" {
+                assert_eq!(std::fs::read(at.join("f")).unwrap(), b"mine");
+                assert_eq!(names(&at).len(), 2);
+                counted.set(counted.get() + 1);
+            }
+        });
+        let undone = tree.finish().undo();
+        no_hook();
+        undone.unwrap();
+        assert_eq!(seen.get(), 1);
+        assert_eq!(std::fs::read(base.join("f")).unwrap(), b"mine");
+        assert_eq!(names(&base), ["f"]);
+    }
+
+    /// Recovery also exchanges the original back after an interrupted restore.
+    #[cfg(unix)]
+    #[test]
+    fn recover_exchanges_the_original_back() {
+        if !exchanges() {
+            return;
+        }
+        let base = tmp("recover-swap");
+        let journal = tmp("recover-swap-journal");
+        std::fs::write(base.join("f"), b"mine").unwrap();
+        let mut tree = Tree::open(&base).unwrap();
+        tree.journal_in(&journal).unwrap();
+        tree.file(&p("f"), 0o644, 6, &b"cached"[..]).unwrap();
+        abandon(tree);
+        let seen = std::rc::Rc::new(std::cell::Cell::new(0));
+        let (at, counted) = (base.clone(), seen.clone());
+        on_hook(move |point| {
+            if point == "swapped back" {
+                assert_eq!(std::fs::read(at.join("f")).unwrap(), b"mine");
+                counted.set(counted.get() + 1);
+            }
+        });
+        let done = recover(&journal);
+        no_hook();
+        assert_eq!(seen.get(), 1);
+        assert_eq!(done.len(), 1, "{done:?}");
+        assert!(!done[0].starts_with("WARNING"), "{done:?}");
+        assert_eq!(std::fs::read(base.join("f")).unwrap(), b"mine");
+        assert_eq!(names(&base), ["f"]);
+    }
+
+    /// Recovery preserves in-place edits even if they arrive during rollback.
+    #[cfg(unix)]
+    #[test]
+    fn recover_keeps_an_entry_edited_as_it_puts_the_original_back() {
+        on_every_filesystem(|_| {
+            let base = tmp("recover-raced");
+            let journal = tmp("recover-raced-journal");
+            std::fs::write(base.join("f"), b"mine").unwrap();
+            let mut tree = Tree::open(&base).unwrap();
+            tree.journal_in(&journal).unwrap();
+            tree.file(&p("f"), 0o644, 6, &b"cached"[..]).unwrap();
+            abandon(tree);
+            let at = base.clone();
+            on_hook(move |now| {
+                if now == "putting back" {
+                    append(&at.join("f"), b", edited");
+                }
+            });
+            let done = recover(&journal);
+            no_hook();
+            assert_eq!(done.len(), 1, "{done:?}");
+            assert!(done[0].starts_with("WARNING"), "{done:?}");
+            assert_eq!(std::fs::read(base.join("f")).unwrap(), b"cached, edited");
+            let all = names(&base);
+            assert_eq!(all.len(), 2, "{all:?}");
+            assert!(all[0].starts_with(".task-restore-original-f-"), "{all:?}");
+            assert_eq!(std::fs::read(base.join(&all[0])).unwrap(), b"mine");
+        });
+    }
+
+    /// Recovery preserves an edit made before the write reaches the journal.
+    #[cfg(unix)]
+    #[test]
+    fn recover_keeps_an_entry_edited_at_once() {
+        on_every_filesystem(|_| {
+            let base = tmp("edited-at-once");
+            let journal = tmp("edited-at-once-journal");
+            std::fs::write(base.join("f"), b"mine").unwrap();
+            let at = base.clone();
+            on_hook(move |now| {
+                if now == "displaced" {
+                    append(&at.join("f"), b", edited");
+                }
+            });
+            let mut tree = Tree::open(&base).unwrap();
+            tree.journal_in(&journal).unwrap();
+            let r = tree.file(&p("f"), 0o644, 6, &b"cached"[..]);
+            no_hook();
+            r.unwrap();
+            abandon(tree);
+            let done = recover(&journal);
+            assert_eq!(done.len(), 1, "{done:?}");
+            assert!(done[0].starts_with("WARNING"), "{done:?}");
+            assert_eq!(std::fs::read(base.join("f")).unwrap(), b"cached, edited");
+            let all = names(&base);
+            assert_eq!(all.len(), 2, "{all:?}");
+            assert_eq!(std::fs::read(base.join(&all[0])).unwrap(), b"mine");
+        });
+    }
+
+    /// If recovery stops just after exchanging the original back, the next
+    /// recovery saves the displaced edit under a `.task-restore-edited-*` name.
+    #[cfg(unix)]
+    #[test]
+    fn recover_keeps_an_edit_a_killed_recovery_displaced() {
+        if !exchanges() {
+            return;
+        }
+        let base = tmp("recover-killed");
+        let journal = tmp("recover-killed-journal");
+        std::fs::write(base.join("f"), b"mine").unwrap();
+        let mut tree = Tree::open(&base).unwrap();
+        tree.journal_in(&journal).unwrap();
+        tree.file(&p("f"), 0o644, 6, &b"cached"[..]).unwrap();
+        abandon(tree);
+        let at = base.clone();
+        on_hook(move |now| {
+            if now == "putting back" {
+                append(&at.join("f"), b", edited");
+            } else if now == "swapped back" {
+                std::panic::resume_unwind(Box::new("killed"));
+            }
+        });
+        let killed = std::panic::catch_unwind(|| recover(&journal));
+        no_hook();
+        assert!(killed.is_err());
+        let done = recover(&journal);
+        assert_eq!(done.len(), 1, "{done:?}");
+        assert!(done[0].starts_with("WARNING"), "{done:?}");
+        assert_eq!(std::fs::read(base.join("f")).unwrap(), b"mine");
+        let all = names(&base);
+        assert_eq!(all.len(), 2, "{all:?}");
+        assert!(all[0].starts_with(".task-restore-edited-f-"), "{all:?}");
+        assert_eq!(
+            std::fs::read(base.join(&all[0])).unwrap(),
+            b"cached, edited"
+        );
+        assert_eq!(std::fs::read_dir(&journal).unwrap().count(), 0);
+    }
+
+    /// Recover an older journal that records a move and an in-place write.
+    #[cfg(unix)]
+    #[test]
+    fn recover_reads_the_journal_of_the_previous_version() {
+        on_every_filesystem(|_| {
+            let base = tmp("old-journal");
+            let journal = tmp("old-journal-dir");
+            std::fs::write(base.join(".task-restore-00000000000000aa"), b"mine").unwrap();
+            std::fs::write(base.join("f"), b"cached").unwrap();
+            std::fs::write(base.join(".task-restore-00000000000000bb"), b"mine").unwrap();
+            let root = capfs::open_ambient_dir(&base, cap_primitives::ambient_authority()).unwrap();
+            let wrote = Wrote {
+                wrote: p("f"),
+                stamp: stamp(&root, Path::new("f")).unwrap().unwrap(),
+            };
+            let lines = [
+                serde_json::to_string(&base.to_string_lossy()).unwrap(),
+                r#"{"parts":["f"],"aside":".task-restore-00000000000000aa"}"#.to_string(),
+                serde_json::to_string(&wrote).unwrap(),
+                r#"{"parts":["gone"],"aside":".task-restore-00000000000000bb"}"#.to_string(),
+            ];
+            std::fs::write(journal.join("x.journal"), lines.join("\n") + "\n").unwrap();
+            let done = recover(&journal);
+            assert_eq!(done.len(), 2, "{done:?}");
+            assert_eq!(std::fs::read(base.join("f")).unwrap(), b"mine");
+            assert_eq!(std::fs::read(base.join("gone")).unwrap(), b"mine");
+            assert_eq!(names(&base), ["f", "gone"]);
+            assert_eq!(std::fs::read_dir(&journal).unwrap().count(), 0);
+        });
+    }
+
+    /// After a kill during staging, recovery removes the temporaries.
+    /// The original stays in place and the new destination never appears.
+    #[cfg(unix)]
+    #[test]
+    fn recover_removes_a_file_cut_short_mid_write() {
+        let base = tmp("midwrite");
+        let journal = tmp("midwrite-journal");
+        std::fs::write(base.join("f"), b"mine").unwrap();
+        let mut tree = Tree::open(&base).unwrap();
+        tree.journal_in(&journal).unwrap();
+        let new = vec![b'n'; 60_000];
+        for name in ["f", "g"] {
+            let mut calls = 0;
+            let data = Midway {
+                data: &new,
+                at: 0,
+                check: || {
+                    calls += 1;
+                    if calls == 1 {
+                        std::panic::resume_unwind(Box::new("killed"));
+                    }
+                },
+            };
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ = tree.file(&p(name), 0o644, new.len() as u64, data);
+            }));
+            assert!(r.is_err());
+        }
+        assert_eq!(names(&base).len(), 3, "{:?}", names(&base));
+        abandon(tree);
+        let done = recover(&journal);
+        assert!(done.is_empty(), "{done:?}");
+        assert_eq!(std::fs::read(base.join("f")).unwrap(), b"mine");
+        assert_eq!(names(&base), ["f"]);
+        assert_eq!(std::fs::read_dir(&journal).unwrap().count(), 0);
+    }
+
+    /// Before the exchange, recovery silently removes the journaled
+    /// temporary and leaves the original alone.
+    #[cfg(unix)]
+    #[test]
+    fn recover_after_a_kill_before_the_exchange() {
+        if !exchanges() {
+            return;
+        }
+        let base = tmp("before");
+        let journal = tmp("before-journal");
+        std::fs::write(base.join("f"), b"mine").unwrap();
+        let mut tree = Tree::open(&base).unwrap();
+        tree.journal_in(&journal).unwrap();
+        killed_at("before the exchange", || {
+            let _ = tree.file(&p("f"), 0o644, 6, &b"cached"[..]);
+        });
+        assert_eq!(std::fs::read(base.join("f")).unwrap(), b"mine");
+        assert_eq!(names(&base).len(), 2);
+        abandon(tree);
+        let done = recover(&journal);
+        assert!(done.is_empty(), "{done:?}");
+        assert_eq!(std::fs::read(base.join("f")).unwrap(), b"mine");
+        assert_eq!(names(&base), ["f"]);
+    }
+
+    /// After publication but before the write record, recovery cannot
+    /// verify the complete file is unchanged. It keeps both files.
+    #[cfg(unix)]
+    #[test]
+    fn recover_after_a_kill_after_the_displacement() {
+        on_every_filesystem(|_| {
+            let base = tmp("after");
+            let journal = tmp("after-journal");
+            std::fs::write(base.join("f"), b"mine").unwrap();
+            let mut tree = Tree::open(&base).unwrap();
+            tree.journal_in(&journal).unwrap();
+            killed_at("displaced", || {
+                let _ = tree.file(&p("f"), 0o644, 6, &b"cached"[..]);
+            });
+            assert_eq!(std::fs::read(base.join("f")).unwrap(), b"cached");
+            abandon(tree);
+            let done = recover(&journal);
+            assert_eq!(done.len(), 1, "{done:?}");
+            assert!(done[0].starts_with("WARNING"), "{done:?}");
+            assert_eq!(std::fs::read(base.join("f")).unwrap(), b"cached");
+            let all = names(&base);
+            assert_eq!(all.len(), 2, "{all:?}");
+            assert!(all[0].starts_with(".task-restore-original-f-"), "{all:?}");
+            assert_eq!(std::fs::read(base.join(&all[0])).unwrap(), b"mine");
+        });
+    }
+
+    /// Without no-replace renames or hard links, a kill during the
+    /// in-place copy leaves the partial file beside the original.
+    #[cfg(unix)]
+    #[test]
+    fn recover_after_a_kill_during_a_copy_in_place() {
+        NO_RENAME_FLAGS.with(|n| n.set(true));
+        NO_HARD_LINKS.with(|n| n.set(true));
+        let base = tmp("copying");
+        let journal = tmp("copying-journal");
+        std::fs::write(base.join("f"), b"mine").unwrap();
+        let mut tree = Tree::open(&base).unwrap();
+        tree.journal_in(&journal).unwrap();
+        let killed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            killed_at("copying", || {
+                let _ = tree.file(&p("f"), 0o644, 6, &b"cached"[..]);
+            });
+        }));
+        NO_RENAME_FLAGS.with(|n| n.set(false));
+        NO_HARD_LINKS.with(|n| n.set(false));
+        killed.unwrap();
+        abandon(tree);
+        let done = recover(&journal);
+        assert_eq!(done.len(), 1, "{done:?}");
+        assert!(done[0].starts_with("WARNING"), "{done:?}");
+        let all = names(&base);
+        assert_eq!(all.len(), 2, "{all:?}");
+        assert!(all[0].starts_with(".task-restore-original-f-"), "{all:?}");
+        assert_eq!(std::fs::read(base.join(&all[0])).unwrap(), b"mine");
+        assert_eq!(std::fs::read(base.join("f")).unwrap(), b"");
+    }
+
+    /// Recovery keeps a concurrent replacement because the restore skips
+    /// the write record when the identity changes.
+    #[cfg(unix)]
+    #[test]
+    fn recover_keeps_a_file_that_replaced_the_entry_at_once() {
+        on_every_filesystem(|_| {
+            let base = tmp("replaced-at-once");
+            let journal = tmp("replaced-at-once-journal");
+            std::fs::write(base.join("f"), b"mine").unwrap();
+            let at = base.clone();
+            on_hook(move |now| {
+                if now == "displaced" {
+                    std::fs::write(at.join("theirs"), b"theirs").unwrap();
+                    std::fs::rename(at.join("theirs"), at.join("f")).unwrap();
+                }
+            });
+            let mut tree = Tree::open(&base).unwrap();
+            tree.journal_in(&journal).unwrap();
+            let r = tree.file(&p("f"), 0o644, 6, &b"cached"[..]);
+            no_hook();
+            r.unwrap();
+            abandon(tree);
+            let done = recover(&journal);
+            assert_eq!(done.len(), 1, "{done:?}");
+            assert!(done[0].starts_with("WARNING"), "{done:?}");
+            assert_eq!(std::fs::read(base.join("f")).unwrap(), b"theirs");
+            let all = names(&base);
+            assert_eq!(all.len(), 2, "{all:?}");
+            assert_eq!(std::fs::read(base.join(&all[0])).unwrap(), b"mine");
+        });
+    }
+
     /// Each fallback must give the same result as the native undo or commit.
     #[cfg(unix)]
     #[test]
     fn undo_and_commit_on_every_filesystem() {
-        on_every_filesystem(|| {
+        on_every_filesystem(|_| {
             let base = tmp("every");
             let journal = tmp("every-journal");
             std::fs::write(base.join("f"), b"mine").unwrap();
@@ -2128,16 +3266,80 @@ mod tests {
         assert_eq!(std::fs::read_dir(&journal).unwrap().count(), 0);
     }
 
-    /// A directory that arrives during the move goes back and the entry fails.
+    /// Undo restores the file that occupied the name at publication,
+    /// even if it arrived during staging.
     #[cfg(unix)]
     #[test]
-    fn a_directory_swapped_in_while_moving_aside_stays() {
-        on_every_filesystem(|| {
+    fn a_file_swapped_in_before_the_exchange_is_kept_for_undo() {
+        on_every_filesystem(|exchange| {
+            let base = tmp("raced");
+            std::fs::write(base.join("f"), b"mine").unwrap();
+            let at = base.clone();
+            let point = if exchange {
+                "before the exchange"
+            } else {
+                "staged"
+            };
+            on_hook(move |now| {
+                if now == point {
+                    std::fs::write(at.join("theirs"), b"theirs").unwrap();
+                    std::fs::rename(at.join("theirs"), at.join("f")).unwrap();
+                }
+            });
+            let mut tree = Tree::open(&base).unwrap();
+            let r = tree.file(&p("f"), 0o644, 6, &b"cached"[..]);
+            no_hook();
+            r.unwrap();
+            assert_eq!(std::fs::read(base.join("f")).unwrap(), b"cached");
+            tree.finish().undo().unwrap();
+            assert_eq!(std::fs::read(base.join("f")).unwrap(), b"theirs");
+            assert_eq!(names(&base), ["f"]);
+        });
+    }
+
+    /// A replacement that arrives during undo keeps its name. The original
+    /// stays beside it.
+    #[cfg(unix)]
+    #[test]
+    fn undo_keeps_a_file_swapped_in_as_it_puts_the_original_back() {
+        on_every_filesystem(|_| {
+            let base = tmp("undo-raced");
+            std::fs::write(base.join("f"), b"mine").unwrap();
+            let mut tree = Tree::open(&base).unwrap();
+            tree.file(&p("f"), 0o644, 6, &b"cached"[..]).unwrap();
+            let at = base.clone();
+            on_hook(move |now| {
+                if now == "putting back" {
+                    std::fs::write(at.join("theirs"), b"theirs").unwrap();
+                    std::fs::rename(at.join("theirs"), at.join("f")).unwrap();
+                }
+            });
+            let undone = tree.finish().undo();
+            no_hook();
+            assert!(undone.is_err());
+            assert_eq!(std::fs::read(base.join("f")).unwrap(), b"theirs");
+            let all = names(&base);
+            assert_eq!(all.len(), 2, "{all:?}");
+            assert_eq!(std::fs::read(base.join(&all[0])).unwrap(), b"mine");
+        });
+    }
+
+    /// A directory that arrives during staging survives the failed restore.
+    /// The temporary is removed.
+    #[cfg(unix)]
+    #[test]
+    fn a_directory_swapped_in_before_the_exchange_stays() {
+        on_every_filesystem(|exchange| {
             let base = tmp("raced-dir");
             std::fs::write(base.join("f"), b"mine").unwrap();
             let at = base.clone();
+            let point = if exchange {
+                "before the exchange"
+            } else {
+                "moving aside"
+            };
             on_hook(move |now| {
-                if now == "moving aside" {
+                if now == point {
                     std::fs::remove_file(at.join("f")).unwrap();
                     std::fs::create_dir(at.join("f")).unwrap();
                     std::fs::write(at.join("f/inside"), b"theirs").unwrap();
@@ -2154,11 +3356,213 @@ mod tests {
         });
     }
 
+    /// A failed write leaves existing files intact and no temporary files,
+    /// even for a new destination.
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_write_leaves_no_temporary() {
+        let base = tmp("failed");
+        let journal = tmp("failed-journal");
+        std::fs::write(base.join("f"), b"mine").unwrap();
+        let mut tree = Tree::open(&base).unwrap();
+        tree.journal_in(&journal).unwrap();
+        assert!(tree.file(&p("f"), 0o644, 1, &b"too long"[..]).is_err());
+        assert!(tree.file(&p("g"), 0o644, 1, &b"too long"[..]).is_err());
+        assert_eq!(std::fs::read(base.join("f")).unwrap(), b"mine");
+        assert_eq!(names(&base), ["f"]);
+        tree.finish().undo().unwrap();
+        assert_eq!(names(&base), ["f"]);
+        assert_eq!(std::fs::read_dir(&journal).unwrap().count(), 0);
+    }
+
+    /// A temporary name collision fails the restore and leaves the file intact.
+    #[cfg(unix)]
+    #[test]
+    fn a_taken_temporary_name_is_left_alone() {
+        let base = tmp("taken");
+        std::fs::write(base.join(".task-restore-taken"), b"theirs").unwrap();
+        NEXT_NAME.with(|n| *n.borrow_mut() = Some(".task-restore-taken".to_string()));
+        let mut tree = Tree::open(&base).unwrap();
+        assert!(tree.file(&p("f"), 0o644, 6, &b"cached"[..]).is_err());
+        tree.finish().undo().unwrap();
+        assert_eq!(names(&base), [".task-restore-taken"]);
+        assert_eq!(
+            std::fs::read(base.join(".task-restore-taken")).unwrap(),
+            b"theirs"
+        );
+    }
+
+    /// Recovery removes only temporaries matching the journaled identity.
+    #[cfg(unix)]
+    #[test]
+    fn recover_leaves_a_temporary_name_holding_another_file() {
+        use std::os::unix::fs::MetadataExt;
+        let base = tmp("foreign");
+        let journal = tmp("foreign-journal");
+        let mut tree = Tree::open(&base).unwrap();
+        tree.journal_in(&journal).unwrap();
+        let Written { journal: held, .. } = tree.finish();
+        let mut held = held.unwrap();
+        for name in ["ours", "theirs"] {
+            std::fs::write(base.join(name), name).unwrap();
+        }
+        let ours = std::fs::metadata(base.join("ours")).unwrap();
+        for name in ["ours", "theirs"] {
+            held.staged(&Staged {
+                staged: p(name),
+                id: (ours.dev(), ours.ino()),
+            })
+            .unwrap();
+        }
+        drop(held.file);
+        let done = recover(&journal);
+        assert!(done.is_empty(), "{done:?}");
+        assert_eq!(names(&base), ["theirs"]);
+    }
+
+    /// Timing-dependent smoke test. A concurrent reader always finds a
+    /// complete file during restore and undo on an exchange-capable filesystem.
+    #[cfg(unix)]
+    #[test]
+    fn a_concurrent_reader_sees_one_whole_file() {
+        const LEN: usize = 1 << 18;
+        if !exchanges() {
+            return;
+        }
+        let base = tmp("concurrent");
+        std::fs::write(base.join("f"), vec![b'0'; LEN]).unwrap();
+        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (started, reading) = std::sync::mpsc::channel();
+        let reader = {
+            let (path, done) = (base.join("f"), done.clone());
+            std::thread::spawn(move || {
+                while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                    let data = std::fs::read(&path).unwrap();
+                    assert_eq!(data.len(), LEN);
+                    assert!(data.iter().all(|&b| b == data[0]));
+                    let _ = started.send(());
+                }
+            })
+        };
+        reading.recv().unwrap();
+        for i in 0..40u8 {
+            let data = vec![b'a' + i % 26; LEN];
+            let mut tree = Tree::open(&base).unwrap();
+            tree.file(&p("f"), 0o644, LEN as u64, data.as_slice())
+                .unwrap();
+            if i % 2 == 0 {
+                tree.finish().commit().unwrap();
+            } else {
+                tree.finish().undo().unwrap();
+            }
+        }
+        done.store(true, std::sync::atomic::Ordering::Relaxed);
+        reader.join().unwrap();
+        assert_eq!(names(&base), ["f"]);
+    }
+
+    /// Undo restores a symlink displaced by a file. Commit drops the link.
+    #[cfg(unix)]
+    #[test]
+    fn a_symlink_displaced_by_a_file_is_put_back_or_dropped() {
+        on_every_filesystem(|_| {
+            for keep in [false, true] {
+                let base = tmp("link-displaced");
+                let journal = tmp("link-displaced-journal");
+                std::os::unix::fs::symlink("target", base.join("f")).unwrap();
+                let mut tree = Tree::open(&base).unwrap();
+                tree.journal_in(&journal).unwrap();
+                tree.file(&p("f"), 0o644, 6, &b"cached"[..]).unwrap();
+                assert_eq!(std::fs::read(base.join("f")).unwrap(), b"cached");
+                if keep {
+                    tree.finish().commit().unwrap();
+                    assert!(!base.join("f").is_symlink());
+                    assert_eq!(std::fs::read(base.join("f")).unwrap(), b"cached");
+                } else {
+                    tree.finish().undo().unwrap();
+                    assert_eq!(
+                        std::fs::read_link(base.join("f")).unwrap(),
+                        Path::new("target")
+                    );
+                }
+                assert_eq!(names(&base), ["f"]);
+                assert_eq!(std::fs::read_dir(&journal).unwrap().count(), 0);
+            }
+        });
+    }
+
+    /// If the destination disappears before exchange, undo removes the
+    /// new file.
+    #[cfg(unix)]
+    #[test]
+    fn a_name_freed_before_the_exchange_is_taken_as_new() {
+        if !exchanges() {
+            return;
+        }
+        let base = tmp("freed");
+        let journal = tmp("freed-journal");
+        std::fs::write(base.join("f"), b"mine").unwrap();
+        let at = base.clone();
+        on_hook(move |now| {
+            if now == "before the exchange" {
+                std::fs::remove_file(at.join("f")).unwrap();
+            }
+        });
+        let mut tree = Tree::open(&base).unwrap();
+        tree.journal_in(&journal).unwrap();
+        let r = tree.file(&p("f"), 0o644, 6, &b"cached"[..]);
+        no_hook();
+        r.unwrap();
+        assert_eq!(std::fs::read(base.join("f")).unwrap(), b"cached");
+        assert_eq!(names(&base), ["f"]);
+        tree.finish().undo().unwrap();
+        assert!(names(&base).is_empty());
+        assert_eq!(std::fs::read_dir(&journal).unwrap().count(), 0);
+    }
+
+    /// Without exchange, undo moves the entry aside first. If it finds a
+    /// replacement and another writer claims the name again, undo reports
+    /// where it left the replacement.
+    #[cfg(unix)]
+    #[test]
+    fn undo_reports_a_file_it_cannot_move_back() {
+        on_every_filesystem(|exchange| {
+            if exchange {
+                return;
+            }
+            let base = tmp("taken-twice");
+            std::fs::write(base.join("f"), b"mine").unwrap();
+            let mut tree = Tree::open(&base).unwrap();
+            tree.file(&p("f"), 0o644, 6, &b"cached"[..]).unwrap();
+            let at = base.clone();
+            on_hook(move |now| {
+                if now == "putting back" {
+                    std::fs::write(at.join("theirs"), b"theirs").unwrap();
+                    std::fs::rename(at.join("theirs"), at.join("f")).unwrap();
+                } else if now == "moved off" {
+                    std::fs::write(at.join("f"), b"again").unwrap();
+                }
+            });
+            let undone = tree.finish().undo();
+            no_hook();
+            let err = undone.unwrap_err().to_string();
+            assert!(err.contains("is now named .task-restore-"), "{err}");
+            assert_eq!(std::fs::read(base.join("f")).unwrap(), b"again");
+            let mut kept: Vec<Vec<u8>> = names(&base)
+                .iter()
+                .filter(|n| n.as_str() != "f")
+                .map(|n| std::fs::read(base.join(n)).unwrap())
+                .collect();
+            kept.sort();
+            assert_eq!(kept, [b"mine".to_vec(), b"theirs".to_vec()]);
+        });
+    }
+
     /// After a failed flush, the next recovery retries with the same journal.
     #[cfg(unix)]
     #[test]
     fn recover_keeps_the_journal_when_the_flush_fails() {
-        on_every_filesystem(|| {
+        on_every_filesystem(|_| {
             let base = tmp("unflushed");
             let journal = tmp("unflushed-journal");
             std::fs::write(base.join("f"), b"mine").unwrap();
@@ -2186,7 +3590,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_name_freed_while_moving_aside_is_taken_as_new() {
-        on_every_filesystem(|| {
+        on_every_filesystem(|_| {
             let base = tmp("freed-aside");
             let journal = tmp("freed-aside-journal");
             std::fs::write(base.join("f"), b"mine").unwrap();
@@ -2209,6 +3613,98 @@ mod tests {
             assert!(names(&base).is_empty());
             assert_eq!(std::fs::read_dir(&journal).unwrap().count(), 0);
         });
+    }
+
+    /// Without exchange, recovery can stop after moving the entry aside,
+    /// linking the original or putting it back. The next run finishes cleanup.
+    #[cfg(unix)]
+    #[test]
+    fn recover_after_a_kill_while_putting_back_without_an_exchange() {
+        for point in ["moved off", "linked", "put back"] {
+            NO_RENAME_FLAGS.with(|n| n.set(true));
+            let base = tmp("put-back-killed");
+            let journal = tmp("put-back-killed-journal");
+            std::fs::write(base.join("f"), b"mine").unwrap();
+            let mut tree = Tree::open(&base).unwrap();
+            tree.journal_in(&journal).unwrap();
+            tree.file(&p("f"), 0o644, 6, &b"cached"[..]).unwrap();
+            abandon(tree);
+            killed_at(point, || {
+                recover(&journal);
+            });
+            NO_RENAME_FLAGS.with(|n| n.set(false));
+            let done = recover(&journal);
+            assert!(done.iter().all(|d| !d.starts_with("WARNING")), "{done:?}");
+            assert_eq!(std::fs::read(base.join("f")).unwrap(), b"mine");
+            assert_eq!(names(&base), ["f"]);
+            assert_eq!(std::fs::read_dir(&journal).unwrap().count(), 0);
+        }
+    }
+
+    /// Without exchange, a kill between linking an edited file back and
+    /// unlinking its temporary name leaves two links. The next recovery
+    /// keeps one link to the edit and saves the original separately.
+    #[cfg(unix)]
+    #[test]
+    fn recover_after_a_kill_while_moving_an_edited_entry_back() {
+        NO_RENAME_FLAGS.with(|n| n.set(true));
+        let base = tmp("move-back-killed");
+        let journal = tmp("move-back-killed-journal");
+        std::fs::write(base.join("f"), b"mine").unwrap();
+        let mut tree = Tree::open(&base).unwrap();
+        tree.journal_in(&journal).unwrap();
+        tree.file(&p("f"), 0o644, 6, &b"cached"[..]).unwrap();
+        abandon(tree);
+        let at = base.clone();
+        on_hook(move |now| match now {
+            "moved off" => {
+                let off = names(&at)
+                    .into_iter()
+                    .find(|n| n.ends_with("-off"))
+                    .unwrap();
+                append(&at.join(off), b", edited");
+            }
+            "linked" => std::panic::resume_unwind(Box::new("killed")),
+            _ => {}
+        });
+        let killed = std::panic::catch_unwind(|| recover(&journal));
+        no_hook();
+        NO_RENAME_FLAGS.with(|n| n.set(false));
+        assert!(killed.is_err());
+        let done = recover(&journal);
+        assert_eq!(done.len(), 1, "{done:?}");
+        assert!(done[0].starts_with("WARNING"), "{done:?}");
+        assert_eq!(std::fs::read(base.join("f")).unwrap(), b"cached, edited");
+        let all = names(&base);
+        assert_eq!(all.len(), 2, "{all:?}");
+        assert!(all[0].starts_with(".task-restore-original-f-"), "{all:?}");
+        assert_eq!(std::fs::read(base.join(&all[0])).unwrap(), b"mine");
+        assert_eq!(std::fs::read_dir(&journal).unwrap().count(), 0);
+    }
+
+    /// After an interrupted exchange back, the next recovery drops the
+    /// displaced symlink and keeps the original.
+    #[cfg(unix)]
+    #[test]
+    fn recover_drops_a_link_a_killed_recovery_exchanged_back() {
+        if !exchanges() {
+            return;
+        }
+        let base = tmp("link-killed");
+        let journal = tmp("link-killed-journal");
+        std::fs::write(base.join("f"), b"mine").unwrap();
+        let mut tree = Tree::open(&base).unwrap();
+        tree.journal_in(&journal).unwrap();
+        tree.symlink(&p("f"), b"target").unwrap();
+        abandon(tree);
+        killed_at("swapped back", || {
+            recover(&journal);
+        });
+        let done = recover(&journal);
+        assert_eq!(done.len(), 1, "{done:?}");
+        assert!(!done[0].starts_with("WARNING"), "{done:?}");
+        assert_eq!(std::fs::read(base.join("f")).unwrap(), b"mine");
+        assert_eq!(names(&base), ["f"]);
     }
 
     #[test]
