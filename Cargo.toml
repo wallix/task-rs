@@ -78,7 +78,8 @@ zip = { version = "9", default-features = false, features = ["deflate-flate2", "
 # no such API.
 cap-primitives = "4"
 # Handle-relative directory walks (openat/fstatat/getdents) for fingerprinting, so
-# no lookup crosses many links; already in the tree through cap-primitives.
+# no lookup crosses many links. ocicas uses renameat2 and renameatx_np.
+# Already pulled in by cap-primitives.
 rustix = { version = "1", default-features = false, features = ["fs", "std"] }
 # gzip decoding for the release archive `task --update` installs from (the tar
 # walk itself is hand-rolled in `crates/task/src/update.rs`). Already in the tree

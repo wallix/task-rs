@@ -8,8 +8,8 @@
 //! one component at a time, never through a symlink, so neither a link on disk
 //! nor one swapped in concurrently can redirect it. Files are always created
 //! as fresh inodes (an existing file, perhaps hard-linked elsewhere, is
-//! unlinked first, never truncated or chmodded), and modes lose setuid,
-//! setgid and sticky.
+//! displaced, never truncated or chmodded), and modes lose setuid, setgid and
+//! sticky.
 //!
 //! A journaled restore syncs the displacement record before moving each
 //! original. Where supported, it flushes the affected directories before
@@ -610,22 +610,94 @@ pub fn is_aside_name(name: &str) -> bool {
 
 const ASIDE_PREFIX: &str = ".task-restore-";
 
-/// Move `from` to `to` in `dir`, failing rather than replacing anything at
-/// `to`: hard-link, then unlink (a filesystem without hard links falls back
-/// to checking `to` is free, then renaming).
+/// Move `from` to `to` in `dir` with a no-replace rename. If unsupported,
+/// try a hard link followed by an unlink. Without either, the check that
+/// `to` is free and the plain rename are separate operations.
 fn no_replace_move(dir: &File, from: &Path, to: &Path) -> Result<()> {
-    match capfs::hard_link(dir, from, dir, to) {
+    let taken = || Error::format(format!("{} is taken", to.display()));
+    match rename_new(dir, from, to) {
+        Ok(true) => return Ok(()),
+        Ok(false) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Err(taken()),
+        Err(e) => return Err(e.into()),
+    }
+    match link_new(dir, from, to) {
         Ok(()) => Ok(capfs::remove_file(dir, from)?),
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-            Err(Error::format(format!("{} is taken", to.display())))
-        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Err(taken()),
         Err(_) => {
             if leaf_type(dir, to)?.is_some() {
-                return Err(Error::format(format!("{} is taken", to.display())));
+                return Err(taken());
             }
             Ok(capfs::rename(dir, from, dir, to)?)
         }
     }
+}
+
+/// Hard-link `from` to `to` in `dir`. An occupied `to` gives `AlreadyExists`.
+fn link_new(dir: &File, from: &Path, to: &Path) -> std::io::Result<()> {
+    #[cfg(test)]
+    if tests::NO_HARD_LINKS.with(|f| f.get()) {
+        return Err(std::io::ErrorKind::Unsupported.into());
+    }
+    capfs::hard_link(dir, from, dir, to)
+}
+
+/// Move the current occupant of `from` aside with one rename. Use a random
+/// destination and check it before a plain rename if the filesystem lacks
+/// no-replace support.
+fn move_off(dir: &File, from: &Path, to: &Path) -> Result<()> {
+    if !rename_new(dir, from, to)? {
+        if leaf_type(dir, to)?.is_some() {
+            return Err(Error::format(format!("{} is taken", to.display())));
+        }
+        capfs::rename(dir, from, dir, to)?;
+    }
+    Ok(())
+}
+
+/// Rename `from` to `to` atomically, returning `AlreadyExists` if `to` is
+/// taken. Return `false` without moving anything if the platform or
+/// filesystem lacks this operation.
+fn rename_new(dir: &File, from: &Path, to: &Path) -> std::io::Result<bool> {
+    #[cfg(test)]
+    if tests::NO_RENAME_FLAGS.with(|f| f.get()) {
+        return Ok(false);
+    }
+    rename_noreplace(dir, from, to)
+}
+
+/// Use rustix for the rename flags that cap-primitives lacks, namely
+/// `RENAME_NOREPLACE` on Linux (`renameat2`) and `RENAME_EXCL` on macOS
+/// (`renameatx_np`). Require single components to confine the rename to
+/// `dir`. Neither name follows a symlink.
+#[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+fn rename_noreplace(dir: &File, from: &Path, to: &Path) -> std::io::Result<bool> {
+    use rustix::fs::RenameFlags;
+    use rustix::io::Errno;
+    for name in [from, to] {
+        let mut comps = name.components();
+        if !matches!(
+            (comps.next(), comps.next()),
+            (Some(std::path::Component::Normal(_)), None)
+        ) || name.as_os_str().as_encoded_bytes().contains(&b'/')
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("{} is not a plain file name", name.display()),
+            ));
+        }
+    }
+    match rustix::fs::renameat_with(dir, from, dir, to, RenameFlags::NOREPLACE) {
+        Ok(()) => Ok(true),
+        // How a kernel or a filesystem without the flag answers.
+        Err(e) if e == Errno::INVAL || e == Errno::NOSYS || e == Errno::NOTSUP => Ok(false),
+        Err(e) => Err(e.into()),
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple")))]
+fn rename_noreplace(_dir: &File, _from: &Path, _to: &Path) -> std::io::Result<bool> {
+    Ok(false)
 }
 
 /// Flush renames in `dir` where the filesystem supports directory sync.
@@ -1115,22 +1187,43 @@ impl Tree {
     fn move_aside(&mut self, parent: &File, leaf: &Path, parts: &[String]) -> Result<bool> {
         match leaf_type(parent, leaf)? {
             None => Ok(false),
-            Some(t) if t.is_dir() => Err(Error::format(format!(
-                "entry {:?}: a directory is in the way",
-                parts.join("/")
-            ))),
+            Some(t) if t.is_dir() => Err(dir_in_the_way(parts)),
             Some(_) => {
                 let aside = Aside {
                     parts: parts.to_vec(),
                     aside: aside_name(),
-                    id: leaf_id(parent, leaf)?.flatten(),
+                    id: None,
                 };
                 // Journaled first: a crash after the move still finds it.
                 if let Some(j) = &mut self.written.journal {
                     j.record(&aside)?;
                 }
-                no_replace_move(parent, leaf, Path::new(&aside.aside))?;
+                // A single rename moves even a file that arrived after
+                // the check. Linking then unlinking could delete it.
+                let to = PathBuf::from(&aside.aside);
+                let to = to.as_path();
+                hook("moving aside");
+                match move_off(parent, leaf, to) {
+                    Ok(()) => {}
+                    // The name is free. The journal record points to
+                    // an aside that was never created.
+                    Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
+                        return Ok(false);
+                    }
+                    Err(e) => return Err(e),
+                }
+                // Track the move for undo before querying the moved file.
                 self.written.asides.push(aside);
+                let moved = leaf_id(parent, to)?.flatten();
+                if let Some(aside) = self.written.asides.last_mut() {
+                    aside.id = moved;
+                }
+                if leaf_type(parent, to)?.is_some_and(|t| t.is_dir()) {
+                    // A directory put there since the check: back it goes.
+                    no_replace_move(parent, to, leaf)?;
+                    self.written.asides.pop();
+                    return Err(dir_in_the_way(parts));
+                }
                 Ok(true)
             }
         }
@@ -1389,6 +1482,13 @@ pub(crate) fn leaf_type(dir: &File, leaf: &Path) -> Result<Option<capfs::FileTyp
     }
 }
 
+fn dir_in_the_way(parts: &[String]) -> Error {
+    Error::format(format!(
+        "entry {:?}: a directory is in the way",
+        parts.join("/")
+    ))
+}
+
 /// Whether `disk` holds exactly what `data` reads to, through fixed buffers.
 fn same_stream(mut disk: impl Read, mut data: impl Read) -> Result<bool> {
     let mut want = [0u8; 8192];
@@ -1515,6 +1615,12 @@ mod tests {
     use super::*;
 
     thread_local! {
+        /// Disable no-replace renames on this thread.
+        pub(super) static NO_RENAME_FLAGS: std::cell::Cell<bool> =
+            const { std::cell::Cell::new(false) };
+        /// Simulate a filesystem without hard links on this thread.
+        pub(super) static NO_HARD_LINKS: std::cell::Cell<bool> =
+            const { std::cell::Cell::new(false) };
         /// Fail directory flushes in this thread's `sync_parents` calls.
         pub(super) static FAIL_SYNC: std::cell::Cell<bool> =
             const { std::cell::Cell::new(false) };
@@ -1912,6 +2018,23 @@ mod tests {
         names
     }
 
+    /// Run `f` with native support, then without no-replace renames,
+    /// then without hard links either.
+    #[cfg(unix)]
+    fn on_every_filesystem(f: impl Fn()) {
+        f();
+        for links in [true, false] {
+            NO_RENAME_FLAGS.with(|n| n.set(true));
+            NO_HARD_LINKS.with(|n| n.set(!links));
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(&f));
+            NO_RENAME_FLAGS.with(|n| n.set(false));
+            NO_HARD_LINKS.with(|n| n.set(false));
+            if let Err(e) = r {
+                std::panic::resume_unwind(e);
+            }
+        }
+    }
+
     #[cfg(unix)]
     fn on_hook(f: impl FnMut(&'static str) + 'static) {
         HOOK.with(|h| *h.borrow_mut() = Some(Box::new(f)));
@@ -1946,6 +2069,35 @@ mod tests {
         drop(journal.map(|j| j.file));
     }
 
+    /// Each fallback must give the same result as the native undo or commit.
+    #[cfg(unix)]
+    #[test]
+    fn undo_and_commit_on_every_filesystem() {
+        on_every_filesystem(|| {
+            let base = tmp("every");
+            let journal = tmp("every-journal");
+            std::fs::write(base.join("f"), b"mine").unwrap();
+            for keep in [false, true] {
+                let mut tree = Tree::open(&base).unwrap();
+                tree.journal_in(&journal).unwrap();
+                tree.file(&p("f"), 0o600, 6, &b"cached"[..]).unwrap();
+                tree.file(&p("g"), 0o600, 3, &b"new"[..]).unwrap();
+                assert_eq!(std::fs::read(base.join("f")).unwrap(), b"cached");
+                assert_eq!(std::fs::read(base.join("g")).unwrap(), b"new");
+                if keep {
+                    tree.finish().commit().unwrap();
+                    assert_eq!(std::fs::read(base.join("f")).unwrap(), b"cached");
+                    assert_eq!(names(&base), ["f", "g"]);
+                } else {
+                    tree.finish().undo().unwrap();
+                    assert_eq!(std::fs::read(base.join("f")).unwrap(), b"mine");
+                    assert_eq!(names(&base), ["f"]);
+                }
+                assert_eq!(std::fs::read_dir(&journal).unwrap().count(), 0);
+            }
+        });
+    }
+
     /// Recovery undoes a restore interrupted between the directory flush
     /// and the commit mark. A normal commit keeps the replacement.
     #[cfg(unix)]
@@ -1976,30 +2128,87 @@ mod tests {
         assert_eq!(std::fs::read_dir(&journal).unwrap().count(), 0);
     }
 
+    /// A directory that arrives during the move goes back and the entry fails.
+    #[cfg(unix)]
+    #[test]
+    fn a_directory_swapped_in_while_moving_aside_stays() {
+        on_every_filesystem(|| {
+            let base = tmp("raced-dir");
+            std::fs::write(base.join("f"), b"mine").unwrap();
+            let at = base.clone();
+            on_hook(move |now| {
+                if now == "moving aside" {
+                    std::fs::remove_file(at.join("f")).unwrap();
+                    std::fs::create_dir(at.join("f")).unwrap();
+                    std::fs::write(at.join("f/inside"), b"theirs").unwrap();
+                }
+            });
+            let mut tree = Tree::open(&base).unwrap();
+            let r = tree.file(&p("f"), 0o644, 6, &b"cached"[..]);
+            no_hook();
+            assert!(r.is_err());
+            assert_eq!(std::fs::read(base.join("f/inside")).unwrap(), b"theirs");
+            assert_eq!(names(&base), ["f"]);
+            tree.finish().undo().unwrap();
+            assert_eq!(names(&base), ["f"]);
+        });
+    }
+
     /// After a failed flush, the next recovery retries with the same journal.
     #[cfg(unix)]
     #[test]
     fn recover_keeps_the_journal_when_the_flush_fails() {
-        let base = tmp("unflushed");
-        let journal = tmp("unflushed-journal");
-        std::fs::write(base.join("f"), b"mine").unwrap();
-        let mut tree = Tree::open(&base).unwrap();
-        tree.journal_in(&journal).unwrap();
-        tree.file(&p("f"), 0o644, 6, &b"cached"[..]).unwrap();
-        abandon(tree);
-        FAIL_SYNC.with(|f| f.set(true));
-        let done = recover(&journal);
-        FAIL_SYNC.with(|f| f.set(false));
-        assert!(
-            done.iter().any(|d| d.starts_with("could not flush")),
-            "{done:?}"
-        );
-        assert_eq!(std::fs::read(base.join("f")).unwrap(), b"mine");
-        assert_eq!(std::fs::read_dir(&journal).unwrap().count(), 1);
-        let done = recover(&journal);
-        assert!(done.is_empty(), "{done:?}");
-        assert_eq!(names(&base), ["f"]);
-        assert_eq!(std::fs::read_dir(&journal).unwrap().count(), 0);
+        on_every_filesystem(|| {
+            let base = tmp("unflushed");
+            let journal = tmp("unflushed-journal");
+            std::fs::write(base.join("f"), b"mine").unwrap();
+            let mut tree = Tree::open(&base).unwrap();
+            tree.journal_in(&journal).unwrap();
+            tree.file(&p("f"), 0o644, 6, &b"cached"[..]).unwrap();
+            abandon(tree);
+            FAIL_SYNC.with(|f| f.set(true));
+            let done = recover(&journal);
+            FAIL_SYNC.with(|f| f.set(false));
+            assert!(
+                done.iter().any(|d| d.starts_with("could not flush")),
+                "{done:?}"
+            );
+            assert_eq!(std::fs::read(base.join("f")).unwrap(), b"mine");
+            assert_eq!(std::fs::read_dir(&journal).unwrap().count(), 1);
+            let done = recover(&journal);
+            assert!(done.is_empty(), "{done:?}");
+            assert_eq!(names(&base), ["f"]);
+            assert_eq!(std::fs::read_dir(&journal).unwrap().count(), 0);
+        });
+    }
+
+    /// Treat a name freed just before the move as new.
+    #[cfg(unix)]
+    #[test]
+    fn a_name_freed_while_moving_aside_is_taken_as_new() {
+        on_every_filesystem(|| {
+            let base = tmp("freed-aside");
+            let journal = tmp("freed-aside-journal");
+            std::fs::write(base.join("f"), b"mine").unwrap();
+            let at = base.clone();
+            on_hook(move |now| {
+                if now == "moving aside" {
+                    std::fs::remove_file(at.join("f")).unwrap();
+                }
+            });
+            let mut tree = Tree::open(&base).unwrap();
+            tree.journal_in(&journal).unwrap();
+            let r = tree.symlink(&p("f"), b"target");
+            no_hook();
+            r.unwrap();
+            assert_eq!(
+                std::fs::read_link(base.join("f")).unwrap(),
+                Path::new("target")
+            );
+            tree.finish().undo().unwrap();
+            assert!(names(&base).is_empty());
+            assert_eq!(std::fs::read_dir(&journal).unwrap().count(), 0);
+        });
     }
 
     #[test]

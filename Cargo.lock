@@ -1863,6 +1863,7 @@ dependencies = [
  "libc",
  "oci-client",
  "reqwest",
+ "rustix",
  "rustls",
  "rustls-graviola",
  "serde",

@@ -39,6 +39,10 @@ rustls-graviola.workspace = true
 [target.'cfg(unix)'.dependencies]
 # `O_NOFOLLOW`/`O_DIRECTORY` for those opens.
 libc.workspace = true
+# Use renameat2 and renameatx_np for atomic no-replace renames. cap-primitives
+# only supports plain renames. rustix wraps both calls safely, whereas libc
+# requires unsafe.
+rustix.workspace = true
 
 [dev-dependencies]
 # The reference zstd codec, for test fixtures.
